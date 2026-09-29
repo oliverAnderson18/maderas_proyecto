@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+artifacts/
+data/
+weights/
+*.pt
+*.joblib
+config.local.yaml
+.DS_Store
+data/
+artifacts/*
+!artifacts/.gitkeep
+visualize_model_comparisons.py
+evaluate_external.py

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maderasClasificador"
+version = "0.1.0"
+description = "Pipeline reproducible de anatomía y clasificación de maderas con YOLO11 y DINOv2"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26,<3", "pandas>=2.1,<3", "scikit-learn>=1.7,<1.8",
+  "joblib>=1.3", "PyYAML>=6", "Pillow>=10", "matplotlib>=3.8",
+  "opencv-python>=4.8", "pycocotools>=2.0.6",
+  "torch>=2.2", "torchvision>=0.17", "ultralytics==8.4.147"
+]
+
+[project.optional-dependencies]
+demo = ["streamlit>=1.35"]
+
+[project.scripts]
+woodlab = "maderas.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["maderas*"]

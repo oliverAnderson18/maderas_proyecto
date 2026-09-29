@@ -1,0 +1,220 @@
+"""Small-scale tests without downloads or network training."""
+
+import copy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import uuid
+from contextlib import contextmanager
+import shutil
+from types import SimpleNamespace
+
+import joblib
+import numpy as np
+import pandas as pd
+from PIL import Image
+from pycocotools import mask as coco_mask
+import yaml
+
+from maderas.common import load_config, read_json, file_hash, write_json, dataset_metadata
+from maderas.prepare import annotation_polygons, filtered_labels, polygon_area, prepare
+from maderas.splits import balanced_splits, quotas, species_quotas
+from maderas.classify import BlockFeatures, train_classifiers
+from maderas.analyze import analyze
+from maderas.features import anatomy_vector
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@contextmanager
+def test_directory():
+    """
+    Prepares the dir. before the tests and cleans after finishing the tests.
+    """
+    # Standard mkdir also works under the Windows sandbox; tempfile uses private ACLs.
+    path = ROOT / "artifacts" / "test_tmp" / uuid.uuid4().hex
+    path.mkdir(parents=True)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
+
+
+def fixture(directory):
+    """
+    Prepares controlled data for the tests, by creating a small artificial dataset.
+    """
+    directory = Path(directory)
+    raw = directory / "raw_selected"
+    (raw / "images").mkdir(parents=True)
+    coco = {"images": [], "annotations": [], "categories": [{"id": 5, "name": "vaso"}, {"id": 9, "name": "radio"}]}
+    for species in range(3):
+        for number in range(6):
+            index = species * 6 + number
+            name = f"{species+1:04d}-{number+1}.png"
+            image = np.zeros((64, 64, 3), dtype=np.uint8)
+            image[:, :, species] = 90 + number * 20
+            image[number:32+number, 16:48] = 230
+            Image.fromarray(image).save(raw / "images" / name)
+            coco["images"].append({"id": index, "file_name": name, "width": 64, "height": 64})
+            coco["annotations"].append({"id": index, "image_id": index, "category_id": 5 if species != 2 else 9,
+                                       "segmentation": [[16, 16, 48, 16, 48, 48, 16, 48]]})
+    write_json(raw / "instances_selected.json", coco)
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    cfg["run_dir"] = str(directory / "run")
+    cfg["data"]["raw_dir"] = str(raw)
+    cfg["data"]["species_map"] = None
+    cfg["split"]["balance_attempts"] = 20
+    cfg["classifier"].update(rf_trees=15, n_jobs=1)
+    cfg["yolo"].update(epochs=1, imgsz=64, batch=2, device="cpu", amp=False, patience=1)
+    path = directory / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    return load_config(path)
+
+
+class PipelineTests(unittest.TestCase):
+    """
+    Groups all tests. Verifies that two values are equal, decimals with tolerance, True or False and
+    that whilst executing, the errors launched are the ones that are expected.
+    """
+    def test_anatomy_from_predictions_and_empty_images(self):
+        """
+        Simulates YOLO prediction and verfies its structure.
+        """
+        import torch
+        result = SimpleNamespace(
+            boxes=SimpleNamespace(cls=torch.tensor([0, 1]), conf=torch.tensor([.8, .9])),
+            masks=SimpleNamespace(xyn=[np.array([[0, 0], [.4, 0], [.4, .4], [0, .4]]),
+                                       np.array([[0, 0], [.04, 0], [.04, .04], [0, .04]])]))
+        vector = anatomy_vector(result, 2, .003)
+        self.assertEqual(len(vector), 15)
+        self.assertEqual(vector[0], 1)
+        self.assertAlmostEqual(vector[2], .16)
+        self.assertEqual(vector[8], 0)
+        np.testing.assert_array_equal(anatomy_vector(SimpleNamespace(boxes=None, masks=None), 2, .003), np.zeros(15))
+
+    def test_area_and_threshold(self):
+        """
+        Verifies that the area is calculated properly and the filtered areas are aswell.
+        """
+        self.assertAlmostEqual(polygon_area([[0, 0], [.5, 0], [.5, .5], [0, .5]]), .25)
+        anns = [{"category_id": 5, "segmentation": [[0, 0, 50, 0, 50, 50, 0, 50]]}]
+        self.assertEqual(len(filtered_labels(anns, 100, 100, {5: 0}, .25)[0]), 1)
+        self.assertEqual(len(filtered_labels(anns, 100, 100, {5: 0}, .251)[0]), 0)
+
+    def test_rle_support_and_holes(self):
+        """
+        Verifies that the pipeline can use RLE and polygons.
+        """
+        mask = np.zeros((32, 32), np.uint8)
+        mask[3:29, 3:29] = 1
+        mask[12:17, 12:17] = 0
+        rle = coco_mask.encode(np.asfortranarray(mask))
+        rle["counts"] = rle["counts"].decode()
+        parts, holes = annotation_polygons({"segmentation": rle}, 32, 32)
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(holes, 1)
+        self.assertGreater(polygon_area(parts[0]), 0)
+
+    def test_stratification_duplicates_and_reproducibility(self):
+        """
+        Creates a small set with 2 speceis and duplicated images, and sees if the 
+        reproducibility, duplicates, stratification and representation of low image species
+        mechanisms work.
+        """
+        frame = pd.DataFrame({"species_id": ["0001"]*7+["0002"]*6,
+                              "sha256": ["a", "a", "b", "c", "d", "e", "f"]+[f"x{i}" for i in range(6)]})
+        presence = np.ones((len(frame), 2), dtype=int)
+        one, _ = balanced_splits(frame, presence, [.7, .15, .15], 42, 10)
+        two, _ = balanced_splits(frame, presence, [.7, .15, .15], 42, 10)
+        np.testing.assert_array_equal(one, two)
+        self.assertEqual(one[0], one[1])
+        for species in frame.species_id.unique():
+            self.assertEqual(set(one[frame.species_id == species]), {"train", "val", "test"})
+        with self.assertRaises(ValueError):
+            quotas(2, [.7, .15, .15])
+        allocations = species_quotas([11] * 96, [.7, .15, .15])
+        np.testing.assert_array_equal(allocations.sum(axis=0), quotas(1056, [.7, .15, .15]))
+        self.assertTrue((allocations >= 1).all())
+
+    def test_no_validation_fit_in_transformer(self):
+        """
+        Verifies that data leakage is no ocurring.
+        """
+        train = pd.DataFrame({"yolo_a": [1., 3.], "dino_a": [2., 4.]})
+        transform = BlockFeatures().fit(train)
+        before = transform.blocks_[0][1].mean_.copy()
+        transform.transform(pd.DataFrame({"yolo_a": [1000.], "dino_a": [-2000.]}))
+        np.testing.assert_array_equal(transform.blocks_[0][1].mean_, before)
+
+    def test_verification_reports_are_scoped_to_each_experiment(self):
+        """Audit and preparation export reports without changing another experiment."""
+        with test_directory() as directory:
+            cfg = fixture(directory)
+            prepare(cfg, audit_only=True)
+            first = Path(cfg["run_dir"]) / "verification"
+            filenames = ("preparation_report.json", "species_by_split.csv", "traits_by_split.csv")
+            original = {name: file_hash(first / name) for name in filenames}
+            for name in filenames:
+                self.assertEqual(original[name], file_hash(Path(cfg["run_dir"]) / "data_audit" / name))
+            other = copy.deepcopy(cfg)
+            other["run_dir"] = str(directory / "second_run")
+            prepare(other)
+            for name in filenames:
+                self.assertEqual(original[name], file_hash(first / name))
+                self.assertEqual(file_hash(Path(other["run_dir"]) / "verification" / name),
+                                 file_hash(Path(other["run_dir"]) / "dataset" / name))
+            prepare(cfg)
+            self.assertFalse(read_json(first / "preparation_report.json")["audit_only"])
+
+    def test_preparation_classification_and_analysis(self):
+        """
+        Integrates all tests.
+        """
+        with test_directory() as directory:
+            cfg = fixture(directory)
+            source = Path(cfg["data"]["raw_dir"]) / "instances_selected.json"
+            original = file_hash(source)
+            report = prepare(cfg)
+            self.assertEqual(report["available_images"], 18)
+            self.assertEqual(file_hash(source), original)
+            out = Path(cfg["run_dir"])
+            manifest = pd.read_csv(out / "dataset/manifest.csv", dtype={"species_id": str, "image_id": str})
+            self.assertEqual(manifest.groupby(["species_id", "split"]).size().min(), 1)
+            self.assertFalse((out / "dataset/data.yaml").read_text().find("images/train") == -1)
+            # Informative synthetic descriptors test the tabular stages without neural networks.
+            rng = np.random.default_rng(10)
+            ids = manifest.species_id.astype(int).to_numpy() - 1
+            yolo = np.eye(3)[ids] + rng.normal(0, .015, (18, 3))
+            dino = np.eye(3)[ids] + rng.normal(0, .015, (18, 3))
+            columns = [f"yolo_{i}" for i in range(3)] + [f"dino_{i}" for i in range(3)]
+            vectors = manifest[["image_id", "file_name", "species_id", "species_name", "split"]].copy()
+            vectors[columns] = np.concatenate([yolo, dino], axis=1)
+            features = out / "features"
+            features.mkdir()
+            vectors.to_csv(features / "vectors.csv", index=False)
+            write_json(features / "schema.json", {"columns": columns,
+                       "manifest_sha256": dataset_metadata(cfg)["manifest_sha256"],
+                       "vectors_sha256": file_hash(features / "vectors.csv")})
+            result = train_classifiers(cfg)
+            self.assertGreaterEqual(result["accuracy"], .9)
+            self.assertEqual(len(list((out / "classifiers").glob("*.joblib"))), 7)
+            best = joblib.load(out / "classifiers/best.joblib")
+            cols, scaler = best.named_steps["features"].blocks_[0]
+            np.testing.assert_allclose(scaler.mean_, vectors.loc[vectors.split == "train", cols].mean().to_numpy())
+            cfg["analysis"]["split"] = "train"  # Train has multiple images per species to test within-species distances.
+            summary = analyze(cfg)
+            self.assertEqual(set(summary), {"yolo", "dino", "fusion"})
+            self.assertGreater(summary["fusion"]["intra_pairs"], 0)
+            self.assertLess(summary["fusion"]["mean_intra_distance"], summary["fusion"]["mean_inter_distance"])
+            self.assertTrue((out / "analysis/fusion/pca.png").is_file())
+            # Changed preparation settings must not silently reuse an existing dataset.
+            altered = copy.deepcopy(cfg)
+            altered["filter"]["min_area_fraction"] = .1
+            with self.assertRaises(ValueError):
+                dataset_metadata(altered)
+
+
+if __name__ == "__main__":
+    unittest.main()

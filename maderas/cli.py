@@ -1,0 +1,62 @@
+"""One entry for all stages; heavy imports are done in demand."""
+
+import argparse
+import json
+from pathlib import Path
+
+from .common import load_config, run_path, runtime_versions, write_json
+
+
+def main():
+    """
+    This function controls all the comands that are passed in the cli and calls the adequate module.
+    1. Define the comands and options allowed
+    2. Read whats written in the terminal
+    3. Load config.yaml or config.local.yaml
+    4. Executes the corresponding stage
+    """
+    parser = argparse.ArgumentParser(description="Clean pipeline YOLO11 + DINOv2 -> RF/SVM")
+    parser.add_argument("command", choices=["doctor", "audit-data", "prepare", "train-yolo", "extract", "train-classifiers", "analyze", "predict"])
+    parser.add_argument("--config", default="config.yaml", help="ll paths are resolved relative to this YAML file.")
+    parser.add_argument("--resume", action="store_true", help="Resumes exclusively train-yolo")
+    parser.add_argument("--image", type=Path, help="New image for prediction")
+    parser.add_argument("--output", type=Path, help="Ouput JSON for prediction")
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    if args.resume and args.command != "train-yolo":
+        parser.error("--resume only applies to train-yolo")
+    if args.command == "doctor":
+        import torch
+        raw = Path(cfg["data"]["raw_dir"])
+        for path in (raw, raw / cfg["data"]["images_dir"], raw / cfg["data"]["coco_file"]):
+            if not path.exists():
+                raise FileNotFoundError(f"{path} does not exist")
+        print(json.dumps({"raw_dir": str(raw), "run_dir": cfg["run_dir"], "cuda": torch.cuda.is_available(),
+                          "versions": runtime_versions()}, indent=2, ensure_ascii=False))
+    elif args.command in ("prepare", "audit-data"):
+        from .prepare import prepare
+        prepare(cfg, audit_only=args.command == "audit-data")
+    elif args.command == "train-yolo":
+        from .segment import train_yolo
+        train_yolo(cfg, args.resume)
+    elif args.command == "extract":
+        from .features import extract
+        extract(cfg)
+    elif args.command == "train-classifiers":
+        from .classify import train_classifiers
+        train_classifiers(cfg)
+    elif args.command == "analyze":
+        from .analyze import analyze
+        analyze(cfg)
+    elif args.command == "predict":
+        if not args.image or not args.image.is_file():
+            parser.error("predict requires --image with an existing image")
+        from .predict import Predictor
+        result = Predictor(cfg).predict(args.image)
+        path = args.output or run_path(cfg, "predictions", args.image.stem + ".json")
+        write_json(path, result)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

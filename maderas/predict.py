@@ -1,0 +1,42 @@
+"""Species inference on a new image with the same extractors."""
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from .common import read_json, run_path, file_hash
+from .features import Extractor, anatomy_columns, model_hash
+from .segment import trained_weights
+
+
+class Predictor:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.schema = read_json(run_path(cfg, "features", "schema.json"))
+        self.selection = read_json(run_path(cfg, "classifiers", "selection.json"))
+        if self.schema["vectors_sha256"] != self.selection["vectors_sha256"]:
+            raise ValueError("The classifier was trained with other vectors.")
+        if file_hash(trained_weights(cfg)) != self.schema["yolo_sha256"]:
+            raise ValueError("The YOLO weights differ from those used to extract the vectors.")
+        for key in ("filter", "yolo", "dino"):
+            if cfg[key] != self.schema["extraction_config"][key]:
+                raise ValueError(f"Configuration {key} It differs from the extraction used for training.")
+        self.extractor = Extractor(cfg)
+        if model_hash(self.extractor.dino) != self.schema["dino_sha256"]:
+            raise ValueError("The DINOv2 weights have changed: use the same extractor as in training.")
+        self.pipeline = joblib.load(run_path(cfg, "classifiers", "best.joblib"))
+        self.species_map = read_json(cfg["data"]["species_map"]) if cfg["data"].get("species_map") else {}
+
+    def predict(self, image_path, top_k=5):
+        a, b = self.extractor.batch([image_path])
+        columns = anatomy_columns(len(self.extractor.class_names)) + [f"dino_{i:03d}" for i in range(b.shape[1])]
+        if columns != self.schema["columns"]:
+            raise ValueError("The vector schema does not match the training.")
+        frame = pd.DataFrame(np.concatenate([a, b], axis=1), columns=columns)
+        probabilities = self.pipeline.predict_proba(frame)[0]
+        ranking = np.argsort(-probabilities, kind="stable")[:top_k]
+        return {"image": str(image_path), "model": self.selection["candidate"],
+                "predicted_species": str(self.pipeline.predict(frame)[0]),
+                "top_k": [{"species_id": str(self.pipeline.classes_[i]),
+                           "species_name": self.species_map.get(str(self.pipeline.classes_[i]), str(self.pipeline.classes_[i])),
+                           "probability": float(probabilities[i])} for i in ranking]}

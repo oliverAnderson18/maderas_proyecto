@@ -53,10 +53,14 @@ raw_selected/
 
 El COCO determina las clases anatómicas y las anotaciones. El identificador de
 especie sale del prefijo del nombre de la imagen, conservando los ceros iniciales.
+Antes de crear los splits, `prepare` conserva únicamente los IDs incluidos en el
+catálogo EUTR configurado mediante `data.eutr_species_xlsx`. Las filas sin código no
+añaden ninguna especie y una celda con varios códigos, como `0700/0701`, incorpora
+ambos. El informe de preparación registra las especies e imágenes descartadas.
 Los `labels/`, CSV y splits antiguos no se usan para construir el nuevo experimento.
 
 `config.yaml` es la plantilla portable. **`config.local.yaml` ya apunta a
-`C:/Users/oliga/Desktop/proyecto/data/raw_selected`**, al peso base de YOLO11 y a la
+`data/raw_selected` de este proyecto**, al peso base de YOLO11 y a la
 caché local de DINOv2 de este equipo. Modifica esas rutas si cambian. No se incluyen
 los 2 GB de imágenes ni pesos en el repositorio. Las rutas relativas se resuelven
 desde el YAML, no desde el directorio donde abres la terminal.
@@ -66,6 +70,7 @@ Parámetros que normalmente cambiarás:
 | Parámetro | Significado | Valor inicial |
 |---|---|---|
 | `run_dir` | Carpeta de un experimento nuevo | `artifacts/experimento_001` |
+| `data.eutr_species_xlsx` | Catálogo de especies permitidas | Libro EUTR de `raw_selected` |
 | `filter.min_area_fraction` | Área mínima / área de imagen | `0.003` = 0,3 % |
 | `split.fractions` | Proporciones train/val/test | 70/15/15 |
 | `seed` | Aleatoriedad reproducible | 42 |
@@ -108,8 +113,11 @@ python -m maderas analyze --config config.local.yaml
 # Imagen nueva: misma extracción y mismo clasificador seleccionado.
 python -m maderas predict --config config.local.yaml --image "ruta/a/imagen.jpg"
 
-# Demo opcional. En la interfaz selecciona tu archivo de configuración.
-streamlit run app.py
+# Evaluar con tests tu experimento.
+python evaluate_external.py <experimento>
+
+# Interfaz
+python -m streamlit run external_evaluation_app.py -- --experiment <experimento>
 ```
 
 Las etapas no sobrescriben experimentos existentes. Para cambiar el filtro, los

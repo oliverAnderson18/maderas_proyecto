@@ -40,7 +40,12 @@ def load_config(path):
         if section not in cfg:
             raise ValueError(f"The section: {section} is not available in {path}")
     cfg["_config_path"] = str(path)
-    for block, key in ((cfg, "run_dir"), (cfg["data"], "raw_dir"), (cfg["data"], "species_map")):
+    for block, key in (
+        (cfg, "run_dir"),
+        (cfg["data"], "raw_dir"),
+        (cfg["data"], "species_map"),
+        (cfg["data"], "eutr_species_xlsx"),
+    ):
         if block.get(key):
             value = Path(block[key]).expanduser()
             block[key] = str(value.resolve() if value.is_absolute() else (path.parent / value).resolve())
@@ -75,6 +80,9 @@ def dataset_signature(cfg):
     it forces user to change the experiment or produce a new one.
     """
     fields = {key: cfg[key] for key in ("data", "filter", "split", "seed")}
+    eutr_path = cfg["data"].get("eutr_species_xlsx")
+    if eutr_path:
+        fields["eutr_species_sha256"] = file_hash(eutr_path)
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 

@@ -1,12 +1,14 @@
 # The relative routs are resolved from the directory of THIS file.
 seed: 42
-run_dir: artifacts/experiment_001 # Change the name for every experiment done.
+run_dir: artifacts/experiment_eutr_001 # Change the name for every experiment done.
 data:
   raw_dir: data/raw_selected
   coco_file: instances_selected.json
   images_dir: images
   species_pattern: '^(\d+)[-_]'
   species_map: data/raw_selected/especies.json
+  eutr_species_xlsx: data/raw_selected/2026_03_23 Listado maderas EUTR marcadas 1.xlsx
+  eutr_species_sheet: NOMBRE CIENTÍFICO SOLO CON FOTO
   missing_images: skip  # The experiment skips the image, error is the other option, which stops the experiment.
 filter:
   min_area_fraction: 0.003  

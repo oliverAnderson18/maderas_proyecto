@@ -17,6 +17,7 @@ import yaml
 from .common import (dataset_signature, file_hash, fresh_directory, read_json,
                      run_path, runtime_versions, write_json)
 from .splits import SPLITS, balanced_splits
+from .xlsx import load_species_ids
 
 
 def polygon_area(points):
@@ -120,21 +121,28 @@ def prepare(cfg, audit_only=False):
         raise ValueError(f"Annotations with unknown image_id: {sorted(unknown)[:10]}")
     species_map = read_json(cfg["data"]["species_map"]) if cfg["data"].get("species_map") else {}
     species_map = {str(k).zfill(4): str(v) for k, v in species_map.items()}
+    eutr_path = cfg["data"].get("eutr_species_xlsx")
+    eutr_sheet = cfg["data"].get("eutr_species_sheet", "NOMBRE CIENTÍFICO SOLO CON FOTO")
+    allowed_species = load_species_ids(eutr_path, eutr_sheet) if eutr_path else None
     rows, labels, presence, missing = [], [], [], []
     totals, before, after = Counter(), Counter(), Counter()
+    excluded_non_eutr = Counter()
     pattern = re.compile(cfg["data"]["species_pattern"])
     for image in sorted(coco["images"], key=lambda item: item["id"]):
         relative = Path(str(image["file_name"]).replace("\\", "/"))
         source = (images_root / relative).resolve()
         if not source.is_relative_to(images_root):
             raise ValueError(f"Path outside of images/: {relative}")
-        if not source.is_file():
-            missing.append(str(relative))
-            continue
         match = pattern.match(relative.stem)
         if not match:
             raise ValueError(f"Cannot obtain {relative} species; revise species_pattern.")
         species_id = match.group(1).zfill(4)
+        if allowed_species is not None and species_id not in allowed_species:
+            excluded_non_eutr[species_id] += 1
+            continue
+        if not source.is_file():
+            missing.append(str(relative))
+            continue
         with Image.open(source) as pil:
             if pil.size != (image["width"], image["height"]):
                 raise ValueError(f"COCO dimensions different from the image: {source}")
@@ -200,6 +208,12 @@ def prepare(cfg, audit_only=False):
     absent = {split: [row["name"] for row in trait_rows if row[split] == 0] for split in SPLITS}
     report = {"coco_images": len(coco["images"]), "available_images": len(frame),
               "species": int(frame.species_id.nunique()), "missing_images": missing,
+              "eutr_filter_enabled": allowed_species is not None,
+              "eutr_source": str(eutr_path) if eutr_path else None,
+              "eutr_source_sha256": file_hash(eutr_path) if eutr_path else None,
+              "eutr_catalog_species": len(allowed_species) if allowed_species is not None else None,
+              "excluded_non_eutr_images": int(sum(excluded_non_eutr.values())),
+              "excluded_non_eutr_species": dict(sorted(excluded_non_eutr.items())),
               "images_without_instances": int((frame.instances == 0).sum()),
               "duplicate_images": int(len(frame) - frame.sha256.nunique()),
               "split_counts": {str(k): int(v) for k, v in frame.split.value_counts().items()},
@@ -213,6 +227,7 @@ def prepare(cfg, audit_only=False):
     write_json(out / "preparation_report.json", report)
     write_json(out / "metadata.json", {"class_names": names, "coco_category_ids": [c["id"] for c in categories],
                "config_signature": dataset_signature(cfg), "coco_sha256": file_hash(coco_path),
+               "eutr_source_sha256": file_hash(eutr_path) if eutr_path else None,
                "manifest_sha256": file_hash(out / "manifest.csv"), "versions": runtime_versions()})
     write_json(out / "config_snapshot.json", cfg)
     # Keep verification reports inside the current experiment.

@@ -9,6 +9,7 @@ import uuid
 from contextlib import contextmanager
 import shutil
 from types import SimpleNamespace
+import zipfile
 
 import joblib
 import numpy as np
@@ -23,6 +24,7 @@ from maderas.splits import balanced_splits, quotas, species_quotas
 from maderas.classify import BlockFeatures, train_classifiers
 from maderas.analyze import analyze
 from maderas.features import anatomy_vector
+from maderas.xlsx import load_species_ids
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,12 +67,44 @@ def fixture(directory):
     cfg["run_dir"] = str(directory / "run")
     cfg["data"]["raw_dir"] = str(raw)
     cfg["data"]["species_map"] = None
+    cfg["data"]["eutr_species_xlsx"] = None
     cfg["split"]["balance_attempts"] = 20
     cfg["classifier"].update(rf_trees=15, n_jobs=1)
     cfg["yolo"].update(epochs=1, imgsz=64, batch=2, device="cpu", amp=False, patience=1)
     path = directory / "config.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     return load_config(path)
+
+
+def eutr_workbook(path, codes):
+    """Create a minimal XLSX catalogue without adding an Excel dependency."""
+    rows = ['<row r="1"><c r="A1" t="inlineStr"><is><t>CODIGO</t></is></c></row>']
+    for row, code in enumerate(codes, start=2):
+        rows.append(
+            f'<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>{code}</t></is></c></row>'
+        )
+    worksheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(rows)}</sheetData></worksheet>'
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="EUTR" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    relationships = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/></Relationships>'
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("xl/workbook.xml", workbook)
+        archive.writestr("xl/_rels/workbook.xml.rels", relationships)
+        archive.writestr("xl/worksheets/sheet1.xml", worksheet)
 
 
 class PipelineTests(unittest.TestCase):
@@ -102,6 +136,27 @@ class PipelineTests(unittest.TestCase):
         anns = [{"category_id": 5, "segmentation": [[0, 0, 50, 0, 50, 50, 0, 50]]}]
         self.assertEqual(len(filtered_labels(anns, 100, 100, {5: 0}, .25)[0]), 1)
         self.assertEqual(len(filtered_labels(anns, 100, 100, {5: 0}, .251)[0]), 0)
+
+    def test_eutr_catalog_filters_dataset_before_splitting(self):
+        with test_directory() as directory:
+            cfg = fixture(directory)
+            workbook = directory / "eutr.xlsx"
+            eutr_workbook(workbook, ["0001", "0002", "0700/0701", ""])
+            self.assertEqual(load_species_ids(workbook, "EUTR"), {"0001", "0002", "0700", "0701"})
+            cfg["data"]["eutr_species_xlsx"] = str(workbook)
+            cfg["data"]["eutr_species_sheet"] = "EUTR"
+
+            report = prepare(cfg)
+
+            manifest = pd.read_csv(
+                Path(cfg["run_dir"]) / "dataset" / "manifest.csv",
+                dtype={"species_id": str},
+            )
+            self.assertEqual(set(manifest.species_id), {"0001", "0002"})
+            self.assertEqual(report["available_images"], 12)
+            self.assertEqual(report["species"], 2)
+            self.assertEqual(report["excluded_non_eutr_images"], 6)
+            self.assertEqual(report["excluded_non_eutr_species"], {"0003": 6})
 
     def test_rle_support_and_holes(self):
         """

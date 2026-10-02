@@ -187,6 +187,8 @@ classifiers/
   test_predictions.csv
   per_species_report.csv
   confusion_matrix.csv
+  per_genus_report.csv
+  genus_confusion_matrix.csv
 analysis/
   {yolo,dino,fusion}/
     pca.png / pca_coordinates.csv
@@ -199,10 +201,12 @@ analysis/
   README.md
 ```
 
-Las métricas finales son accuracy, balanced accuracy, F1 macro, F1 ponderado,
-precision macro, recall macro, top-k y métricas por especie. La comparación de los
-seis candidatos es de **validación**. Solo el elegido recibe evaluación de test;
-no se elige el modelo mirando test ni se refita con test.
+Las métricas principales por especie son accuracy, balanced accuracy, F1 macro,
+F1 ponderado, precision macro, recall macro y top-k. También se informa de accuracy,
+balanced accuracy, F1 macro y top-k por género, obtenido de la primera palabra del
+nombre científico. La comparación de los seis candidatos es de **validación**, pero
+la elección continúa basándose en el F1 macro por especie. Solo el elegido recibe
+evaluación de test; no se elige el modelo mirando test ni se refita con test.
 
 Los análisis muestran por defecto las imágenes de test, con normalización y PCA
 ajustadas exclusivamente en train. Las matrices entre especies comparan centroides;
@@ -260,7 +264,9 @@ and fusion RF/SVM candidate. Each model receives its own
 `external_evaluation/<candidate>/summary.json` and `external_predictions.csv`.
 The root evaluation folder also contains a combined summary and model comparison.
 The CSV reports confidence, whether the true species appears in top-k, its position
-and its probability. Use `--top-k N`, `--batch N`, `--xlsx PATH`, `--images-dir PATH`
+and its probability. It also reports genus accuracy from the first word of each
+scientific name, while species accuracy remains the primary result. Use `--top-k N`,
+`--batch N`, `--xlsx PATH`, `--images-dir PATH`
 or `--sheet NAME` when needed.
 
 Audit and preparation reports are also saved in `<run_dir>/verification/`.

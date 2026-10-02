@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -15,6 +17,21 @@ from sklearn.svm import SVC
 
 from .common import fresh_directory, run_path, write_json
 from .features import load_vectors
+
+
+def scientific_genus(species_name):
+    """Return the first word of a scientific name, used as its genus."""
+    text = " ".join(str(species_name or "").replace("\u00a0", " ").split())
+    return text.split(" ", 1)[0] if text else ""
+
+
+def species_name_mapping(frame):
+    """Build an unambiguous species ID to scientific-name mapping."""
+    pairs = frame[["species_id", "species_name"]].drop_duplicates()
+    duplicated = pairs.loc[pairs.species_id.duplicated(keep=False), "species_id"].unique().tolist()
+    if duplicated:
+        raise ValueError(f"Species IDs have more than one scientific name: {duplicated}")
+    return dict(zip(pairs.species_id, pairs.species_name))
 
 
 class BlockFeatures(TransformerMixin, BaseEstimator):
@@ -43,7 +60,7 @@ class BlockFeatures(TransformerMixin, BaseEstimator):
         return np.concatenate(parts, axis=1) / np.sqrt(len(parts)) # If only YOLO or DINOv2, sqrt equals 1.
 
 
-def metrics(y_true, predictions, probabilities, classes):
+def metrics(y_true, predictions, probabilities, classes, species_names=None):
     labels = np.asarray(classes)
     result = {
         "n_images": len(y_true), "n_species": len(labels),
@@ -58,6 +75,33 @@ def metrics(y_true, predictions, probabilities, classes):
     for k in (1, 3, 5):
         actual = min(k, len(labels))
         result[f"top_{actual}_accuracy"] = float((ranking[:, :actual] == np.asarray(y_true)[:, None]).any(axis=1).mean())
+    if species_names is not None:
+        true_genera = np.asarray([scientific_genus(species_names[str(value)]) for value in y_true])
+        predicted_genera = np.asarray([scientific_genus(species_names[str(value)]) for value in predictions])
+        genus_labels = np.asarray(sorted(set(true_genera)))
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="The number of unique classes is greater than 50% of the number of samples.*",
+                category=UserWarning,
+            )
+            result.update({
+                "n_genera": len(genus_labels),
+                "genus_accuracy": float(accuracy_score(true_genera, predicted_genera)),
+                "genus_balanced_accuracy": float(balanced_accuracy_score(true_genera, predicted_genera)),
+                "genus_f1_macro": float(f1_score(
+                    true_genera, predicted_genera, labels=genus_labels, average="macro", zero_division=0
+                )),
+            })
+        ranking_genera = np.asarray([
+            [scientific_genus(species_names[str(species_id)]) for species_id in row]
+            for row in ranking
+        ])
+        for k in (1, 3, 5):
+            actual = min(k, len(labels))
+            result[f"top_{actual}_genus_accuracy"] = float(
+                (ranking_genera[:, :actual] == true_genera[:, None]).any(axis=1).mean()
+            )
     # SVC.predict and the argmax of calibrated probabilities can differ.
     return result
 
@@ -70,6 +114,7 @@ def train_classifiers(cfg):
     train = frame.loc[masks["train"]]
     val = frame.loc[masks["val"]]
     test = frame.loc[masks["test"]]
+    species_names = species_name_mapping(frame)
     species = sorted(train.species_id.unique())
     if len(species) < 2:
         raise ValueError("At least two species are needed.")
@@ -89,13 +134,32 @@ def train_classifiers(cfg):
             name = f"{representation}_{family}"
             pipeline = Pipeline([("features", BlockFeatures(representation)), ("model", estimator)])
             pipeline.fit(train, train.species_id)
+            train_prediction = pipeline.predict(train)
+            train_probabilities = pipeline.predict_proba(train)
+            train_score = metrics(
+                train.species_id, train_prediction, train_probabilities, pipeline.classes_, species_names
+            )
             prediction = pipeline.predict(val)
             probabilities = pipeline.predict_proba(val)
-            score = metrics(val.species_id, prediction, probabilities, pipeline.classes_)
-            results.append({"candidate": name, "representation": representation, "family": family, **score})
+            score = metrics(val.species_id, prediction, probabilities, pipeline.classes_, species_names)
+            train_diagnostics = {
+                "train_accuracy": train_score["accuracy"],
+                "train_f1_macro": train_score["f1_macro"],
+                "train_genus_accuracy": train_score["genus_accuracy"],
+                "train_genus_f1_macro": train_score["genus_f1_macro"],
+            }
+            results.append({
+                "candidate": name, "representation": representation, "family": family,
+                **train_diagnostics, **score,
+            })
             models[name] = pipeline
             joblib.dump(pipeline, out / f"{name}.joblib")
-            print(f"VALIDATION {name}: accuracy={score['accuracy']:.3f}, F1 macro={score['f1_macro']:.3f}")
+            print(
+                f"TRAIN {name}: species accuracy={train_score['accuracy']:.3f}, "
+                f"genus accuracy={train_score['genus_accuracy']:.3f} | "
+                f"VALIDATION: species accuracy={score['accuracy']:.3f}, "
+                f"genus accuracy={score['genus_accuracy']:.3f}, species F1 macro={score['f1_macro']:.3f}"
+            )
     comparison = pd.DataFrame(results).sort_values(["f1_macro", "accuracy", "candidate"], ascending=[False, False, True])
     comparison.to_csv(out / "validation_comparison.csv", index=False)
     representation = settings.get("select_representation", "fusion")
@@ -108,7 +172,7 @@ def train_classifiers(cfg):
     # The election is fixed before consulting test.
     prediction = best.predict(test)
     probabilities = best.predict_proba(test)
-    final = metrics(test.species_id, prediction, probabilities, best.classes_)
+    final = metrics(test.species_id, prediction, probabilities, best.classes_, species_names)
     final.update({"selected_candidate": chosen, "selection_metric": "validation.f1_macro",
                   "fit_split": "train", "evaluation_split": "test", "vectors_sha256": schema["vectors_sha256"],
                   "limitation": "No specimen IDs; independence between photos of the same piece is not guaranteed.",
@@ -119,9 +183,32 @@ def train_classifiers(cfg):
     pd.DataFrame(report).T.to_csv(out / "per_species_report.csv")
     matrix = confusion_matrix(test.species_id, prediction, labels=best.classes_)
     pd.DataFrame(matrix, index=best.classes_, columns=best.classes_).to_csv(out / "confusion_matrix.csv")
+    true_genera = np.asarray([scientific_genus(species_names[str(value)]) for value in test.species_id])
+    predicted_genera = np.asarray([scientific_genus(species_names[str(value)]) for value in prediction])
+    genera = sorted(set(true_genera))
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="The number of unique classes is greater than 50% of the number of samples.*",
+            category=UserWarning,
+        )
+        genus_report = classification_report(
+            true_genera, predicted_genera, labels=genera, output_dict=True, zero_division=0
+        )
+        genus_matrix = confusion_matrix(true_genera, predicted_genera, labels=genera)
+    write_json(out / "per_genus_report.json", genus_report)
+    pd.DataFrame(genus_report).T.to_csv(out / "per_genus_report.csv")
+    pd.DataFrame(genus_matrix, index=genera, columns=genera).to_csv(out / "genus_confusion_matrix.csv")
     predictions = test[["image_id", "file_name", "species_id", "species_name"]].copy()
     predictions["predicted_species"] = prediction
-    predictions["correct"] = predictions.species_id == prediction
+    predictions["predicted_species_name"] = [species_names[str(value)] for value in prediction]
+    predictions["species_correct"] = predictions.species_id == prediction
+    predictions["correct"] = predictions["species_correct"]
+    predictions["true_genus"] = predictions.species_name.map(scientific_genus)
+    predictions["predicted_genus"] = predictions.predicted_species_name.map(scientific_genus)
+    predictions["genus_correct"] = (
+        predictions.true_genus.str.casefold() == predictions.predicted_genus.str.casefold()
+    )
     ranked = np.argsort(-probabilities, axis=1, kind="stable")[:, :min(5, len(best.classes_))]
     for rank in range(ranked.shape[1]):
         predictions[f"top_{rank+1}_species"] = best.classes_[ranked[:, rank]]
@@ -130,5 +217,9 @@ def train_classifiers(cfg):
     write_json(out / "selection.json", {"candidate": chosen, "representation": eligible.iloc[0].representation,
                "vectors_sha256": schema["vectors_sha256"], "classes": best.classes_.tolist(),
                "classifier_config": settings, "seed": cfg["seed"]})
-    print(f"TEST ({chosen}): accuracy={final['accuracy']:.3f}, F1 macro={final['f1_macro']:.3f}, recall macro={final['recall_macro']:.3f}")
+    print(
+        f"TEST ({chosen}): species accuracy={final['accuracy']:.3f}, "
+        f"genus accuracy={final['genus_accuracy']:.3f}, species F1 macro={final['f1_macro']:.3f}, "
+        f"species recall macro={final['recall_macro']:.3f}"
+    )
     return final

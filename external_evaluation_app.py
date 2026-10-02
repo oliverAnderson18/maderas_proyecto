@@ -16,6 +16,12 @@ ROOT = Path(__file__).resolve().parent
 ARTIFACTS = ROOT / "artifacts"
 
 
+def scientific_genus(species_name):
+    """Return the first word of a scientific name, used as its genus."""
+    text = " ".join(str(species_name or "").replace("\u00a0", " ").split())
+    return text.split(" ", 1)[0] if text else ""
+
+
 def normalize_species_id(value):
     """Represent numeric species identifiers with four characters."""
     text = str(value).strip()
@@ -70,6 +76,22 @@ def load_evaluation(experiment, candidate):
     summary = json.loads((directory / "summary.json").read_text(encoding="utf-8-sig"))
     for column in ("true_species_id", "predicted_species", "probability_top1_species"):
         detail[column] = detail[column].map(normalize_species_id)
+    if "predicted_species_name" not in detail:
+        config_path = ARTIFACTS / experiment / "dataset" / "config_snapshot.json"
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        names = load_species_map(config)
+        detail["predicted_species_name"] = detail["predicted_species"].map(
+            lambda species_id: names.get(species_id, species_id)
+        )
+    if "true_genus" not in detail:
+        detail["true_genus"] = detail["true_species_name"].map(scientific_genus)
+    if "predicted_genus" not in detail:
+        detail["predicted_genus"] = detail["predicted_species_name"].map(scientific_genus)
+    if "genus_correct" not in detail:
+        detail["genus_correct"] = (
+            detail["true_genus"].str.casefold() == detail["predicted_genus"].str.casefold()
+        )
+    summary.setdefault("direct_genus_accuracy", float(detail["genus_correct"].mean()))
     return detail, summary
 
 
@@ -147,7 +169,7 @@ def percentage(value):
 def main():
     st.set_page_config(page_title="External model evaluation", page_icon="🌳", layout="wide")
     st.title("External model evaluation")
-    st.caption("Inspect each external image, its ground truth, top-5 predictions and confidence.")
+    st.caption("Inspect species predictions first, with genus agreement as a secondary result.")
 
     defaults = command_line_defaults()
     experiments = available_experiments()
@@ -167,13 +189,18 @@ def main():
 
     filter_name = st.sidebar.selectbox(
         "Images",
-        ["All", "Top-1 correct", "Top-1 wrong", "Inside top-5", "Outside top-5", "Unsupported species"],
+        ["All", "Species correct", "Species wrong", "Genus correct, species wrong", "Genus wrong",
+         "Inside top-5", "Outside top-5", "Unsupported species"],
     )
     filtered = detail
-    if filter_name == "Top-1 correct":
+    if filter_name == "Species correct":
         filtered = detail[detail["prediction_correct"]]
-    elif filter_name == "Top-1 wrong":
+    elif filter_name == "Species wrong":
         filtered = detail[~detail["prediction_correct"]]
+    elif filter_name == "Genus correct, species wrong":
+        filtered = detail[detail["genus_correct"] & ~detail["prediction_correct"]]
+    elif filter_name == "Genus wrong":
+        filtered = detail[~detail["genus_correct"]]
     elif filter_name == "Inside top-5":
         filtered = detail[detail["true_species_in_top_k"]]
     elif filter_name == "Outside top-5":
@@ -195,11 +222,12 @@ def main():
     )
     row = detail.loc[selected_index]
 
-    metric_columns = st.columns(4)
-    metric_columns[0].metric("External top-1 accuracy", percentage(summary["direct_accuracy"]))
-    metric_columns[1].metric("External top-5 accuracy", percentage(summary["top_k_accuracy"]))
-    metric_columns[2].metric("Supported top-5 accuracy", percentage(summary["supported_top_k_accuracy"]))
-    metric_columns[3].metric("Mean top-1 confidence", percentage(summary["mean_top1_probability"]))
+    metric_columns = st.columns(5)
+    metric_columns[0].metric("Species accuracy", percentage(summary["direct_accuracy"]))
+    metric_columns[1].metric("Genus accuracy", percentage(summary["direct_genus_accuracy"]))
+    metric_columns[2].metric("Species top-5", percentage(summary["top_k_accuracy"]))
+    metric_columns[3].metric("Supported species top-5", percentage(summary["supported_top_k_accuracy"]))
+    metric_columns[4].metric("Mean top-1 confidence", percentage(summary["mean_top1_probability"]))
 
     image_path = Path(row.image)
     left, right = st.columns([1, 1.35], gap="large")
@@ -209,10 +237,18 @@ def main():
             st.image(str(image_path), use_container_width=True)
         else:
             st.error(f"Image not found: {image_path}")
-        status = "Correct" if bool(row.prediction_correct) else "Incorrect"
         st.markdown(f"**Ground truth:** `{row.true_species_id}` — {row.true_species_name}")
-        st.markdown(f"**Saved direct prediction:** `{row.predicted_species}`")
-        st.markdown(f"**Result:** {status}")
+        st.markdown(
+            f"**Saved direct prediction:** `{row.predicted_species}` — {row.predicted_species_name}"
+        )
+        if bool(row.prediction_correct):
+            st.success("Species: Correct")
+        else:
+            st.error("Species: Incorrect")
+        genus_status = "Correct" if bool(row.genus_correct) else "Incorrect"
+        st.markdown(
+            f"**Genus:** {genus_status} (`{row.true_genus}` vs. `{row.predicted_genus}`)"
+        )
         st.markdown(f"**Saved top-1 confidence:** {percentage(row.top1_probability)}")
         st.markdown(
             f"**True species in saved top-5:** {'Yes' if bool(row.true_species_in_top_k) else 'No'}"
@@ -229,6 +265,9 @@ def main():
         direct, ranking = calculate_ranking(experiment, candidate, image_path)
         display = ranking.copy()
         display["Correct species"] = display["Species ID"].eq(row.true_species_id)
+        display["Correct genus"] = display["Species"].map(scientific_genus).str.casefold().eq(
+            str(row.true_genus).casefold()
+        )
         display["Confidence"] = display["Confidence"].map(lambda value: f"{value:.2%}")
         st.dataframe(display, hide_index=True, use_container_width=True)
 
@@ -244,7 +283,8 @@ def main():
     with st.expander("Per-image evaluation table"):
         columns = [
             "number", "true_species_id", "true_species_name", "predicted_species",
-            "prediction_correct", "top1_probability", "true_species_in_top_k",
+            "predicted_species_name", "prediction_correct", "true_genus", "predicted_genus",
+            "genus_correct", "top1_probability", "true_species_in_top_k",
             "true_species_rank", "true_species_probability", "species_supported",
         ]
         st.dataframe(detail[columns], hide_index=True, use_container_width=True)

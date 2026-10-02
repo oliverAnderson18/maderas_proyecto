@@ -94,7 +94,13 @@ Accuracy mide la proporción de imágenes acertadas. Recall macro promedia el re
 de cada especie, F1 macro promedia su F1 y les da el mismo peso. Balanced accuracy
 coincide con recall macro cuando se evalúan todas las especies. Precision macro,
 F1 ponderado, top-3/top-5, matriz de confusión y resultados por especie complementan
-la evaluación. El top-k se limita al número de especies disponibles.
+la evaluación. El top-k se limita al número de especies disponibles. Como análisis
+secundario se calculan también accuracy, balanced accuracy, F1 macro y top-k por
+género, considerando como género la primera palabra del nombre científico. Estas
+métricas permiten reconocer errores dentro del mismo género, pero no intervienen en
+la selección del modelo, que sigue priorizando la clasificación exacta de especie.
+El resumen de candidatos incluye accuracy y F1 de train con el prefijo `train_`
+únicamente como diagnóstico de sobreajuste; la selección usa solo validación.
 
 No se reportan cifras reales antes de entrenar. La prueba sintética comprueba
 funcionamiento, no calidad científica. La selección y sus ajustes se deben cerrar

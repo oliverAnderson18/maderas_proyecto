@@ -217,23 +217,33 @@ def find_numbered_images(images_dir, numbers):
     return [indexed[number] for number in numbers]
 
 
-def extract_external_vectors(config, schema, paths, batch_size):
-    """Extract YOLO and DINOv2 vectors once for all classifier candidates."""
+def extract_external_vectors(config, schema, paths, numbers, batch_size):
+    """Extract every configured rotation once for all classifier candidates."""
     from maderas.features import Extractor, anatomy_columns
 
     extractor = Extractor(config)
-    yolo_parts, dino_parts = [], []
+    rotation_angles = schema.get("rotation_angles", [0])
+    yolo_parts, dino_parts, metadata = [], [], []
     for start in range(0, len(paths), batch_size):
-        yolo, dino = extractor.batch(paths[start:start + batch_size])
+        batch_paths = paths[start:start + batch_size]
+        batch_numbers = numbers[start:start + batch_size]
+        yolo, dino = extractor.batch(batch_paths, rotation_angles)
         yolo_parts.append(yolo)
         dino_parts.append(dino)
+        metadata.append(pd.DataFrame({
+            "external_number": np.repeat(batch_numbers, len(rotation_angles)),
+            "rotation_deg": np.tile(rotation_angles, len(batch_paths)),
+        }))
         print(f"External vectors: {min(start + batch_size, len(paths))}/{len(paths)}", flush=True)
     yolo = np.concatenate(yolo_parts)
     dino = np.concatenate(dino_parts)
     columns = anatomy_columns(len(extractor.class_names)) + [f"dino_{i:03d}" for i in range(dino.shape[1])]
     if columns != schema["columns"]:
         raise ValueError("External vector columns do not match the experiment feature schema.")
-    return pd.DataFrame(np.concatenate([yolo, dino], axis=1), columns=columns)
+    return pd.concat([
+        pd.concat(metadata, ignore_index=True),
+        pd.DataFrame(np.concatenate([yolo, dino], axis=1), columns=columns),
+    ], axis=1)
 
 
 def model_predictions(model, candidate, numbers, paths, vectors, top_k, species_names):
@@ -243,20 +253,24 @@ def model_predictions(model, candidate, numbers, paths, vectors, top_k, species_
     classes = np.asarray([normalize_species_id(value) for value in model.classes_])
     if top_k > len(classes):
         raise ValueError(f"Model {candidate} has only {len(classes)} classes; top-{top_k} is unavailable.")
-    direct = [normalize_species_id(value) for value in model.predict(vectors)]
-    probabilities = model.predict_proba(vectors)
-    ranking = np.argsort(-probabilities, axis=1, kind="stable")[:, :top_k]
+    view_probabilities = model.predict_proba(vectors)
     predictions = {}
     for row, (number, path) in enumerate(zip(numbers, paths)):
+        mask = vectors.external_number.to_numpy() == number
+        probabilities = view_probabilities[mask].mean(axis=0)
+        ranking = np.argsort(-probabilities, kind="stable")[:top_k]
+        direct = classes[int(np.argmax(probabilities))]
         top = [
             {"species_id": classes[index], "species_name": species_names.get(classes[index], classes[index]),
-             "probability": float(probabilities[row, index])}
-            for index in ranking[row]
+             "probability": float(probabilities[index])}
+            for index in ranking
         ]
         predictions[number] = (
             Path(f"{number}.json"),
-            {"image": str(path), "model": candidate, "predicted_species": direct[row],
-             "predicted_species_name": species_names.get(direct[row], direct[row]), "top_k": top},
+            {"image": str(path), "model": candidate, "predicted_species": direct,
+             "predicted_species_name": species_names.get(direct, direct),
+             "rotation_angles": sorted(vectors.loc[mask, "rotation_deg"].astype(int).tolist()),
+             "rotation_pooling": "mean_class_probability", "top_k": top},
         )
     return predictions, set(classes)
 
@@ -393,7 +407,7 @@ def main():
     paths = find_numbered_images(args.images_dir.resolve(), numbers)
     config, schema = load_experiment_config(experiment_dir)
     species_names = load_species_names(config)
-    vectors = extract_external_vectors(config, schema, paths, args.batch)
+    vectors = extract_external_vectors(config, schema, paths, numbers, args.batch)
 
     output_dir = experiment_dir / "external_evaluation"
     output_dir.mkdir(parents=True, exist_ok=True)

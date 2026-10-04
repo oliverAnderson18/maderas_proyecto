@@ -34,6 +34,18 @@ def species_name_mapping(frame):
     return dict(zip(pairs.species_id, pairs.species_name))
 
 
+def pooled_predictions(pipeline, frame):
+    """Average class probabilities across rotations of each original image."""
+    view_probabilities = pipeline.predict_proba(frame)
+    probability_frame = pd.DataFrame(view_probabilities, columns=pipeline.classes_)
+    probability_frame.insert(0, "image_id", frame.image_id.to_numpy())
+    probabilities = probability_frame.groupby("image_id", sort=False).mean()
+    images = frame.drop_duplicates("image_id", keep="first").copy()
+    probabilities = probabilities.loc[images.image_id].to_numpy()
+    predictions = np.asarray(pipeline.classes_)[np.argmax(probabilities, axis=1)]
+    return images, predictions, probabilities
+
+
 class BlockFeatures(TransformerMixin, BaseEstimator):
     """
     Standardize each block in the training set and balance its norm before concatenating. This makes 
@@ -134,14 +146,12 @@ def train_classifiers(cfg):
             name = f"{representation}_{family}"
             pipeline = Pipeline([("features", BlockFeatures(representation)), ("model", estimator)])
             pipeline.fit(train, train.species_id)
-            train_prediction = pipeline.predict(train)
-            train_probabilities = pipeline.predict_proba(train)
+            train_images, train_prediction, train_probabilities = pooled_predictions(pipeline, train)
             train_score = metrics(
-                train.species_id, train_prediction, train_probabilities, pipeline.classes_, species_names
+                train_images.species_id, train_prediction, train_probabilities, pipeline.classes_, species_names
             )
-            prediction = pipeline.predict(val)
-            probabilities = pipeline.predict_proba(val)
-            score = metrics(val.species_id, prediction, probabilities, pipeline.classes_, species_names)
+            val_images, prediction, probabilities = pooled_predictions(pipeline, val)
+            score = metrics(val_images.species_id, prediction, probabilities, pipeline.classes_, species_names)
             train_diagnostics = {
                 "train_accuracy": train_score["accuracy"],
                 "train_f1_macro": train_score["f1_macro"],
@@ -170,20 +180,23 @@ def train_classifiers(cfg):
     best = models[chosen]
     joblib.dump(best, out / "best.joblib")
     # The election is fixed before consulting test.
-    prediction = best.predict(test)
-    probabilities = best.predict_proba(test)
-    final = metrics(test.species_id, prediction, probabilities, best.classes_, species_names)
+    test_images, prediction, probabilities = pooled_predictions(best, test)
+    final = metrics(test_images.species_id, prediction, probabilities, best.classes_, species_names)
     final.update({"selected_candidate": chosen, "selection_metric": "validation.f1_macro",
                   "fit_split": "train", "evaluation_split": "test", "vectors_sha256": schema["vectors_sha256"],
+                  "rotation_angles": settings.get("rotation_angles", [0]),
+                  "rotation_pooling": "mean_class_probability_per_original_image",
                   "limitation": "No specimen IDs; independence between photos of the same piece is not guaranteed.",
                   "probability_note": "SVM probabilities are calibrated internally using only train; predict may differ from top-1 by probability."})
     write_json(out / "test_metrics.json", final)
-    report = classification_report(test.species_id, prediction, labels=best.classes_, output_dict=True, zero_division=0)
+    report = classification_report(
+        test_images.species_id, prediction, labels=best.classes_, output_dict=True, zero_division=0
+    )
     write_json(out / "per_species_report.json", report)
     pd.DataFrame(report).T.to_csv(out / "per_species_report.csv")
-    matrix = confusion_matrix(test.species_id, prediction, labels=best.classes_)
+    matrix = confusion_matrix(test_images.species_id, prediction, labels=best.classes_)
     pd.DataFrame(matrix, index=best.classes_, columns=best.classes_).to_csv(out / "confusion_matrix.csv")
-    true_genera = np.asarray([scientific_genus(species_names[str(value)]) for value in test.species_id])
+    true_genera = np.asarray([scientific_genus(species_names[str(value)]) for value in test_images.species_id])
     predicted_genera = np.asarray([scientific_genus(species_names[str(value)]) for value in prediction])
     genera = sorted(set(true_genera))
     with warnings.catch_warnings():
@@ -199,7 +212,7 @@ def train_classifiers(cfg):
     write_json(out / "per_genus_report.json", genus_report)
     pd.DataFrame(genus_report).T.to_csv(out / "per_genus_report.csv")
     pd.DataFrame(genus_matrix, index=genera, columns=genera).to_csv(out / "genus_confusion_matrix.csv")
-    predictions = test[["image_id", "file_name", "species_id", "species_name"]].copy()
+    predictions = test_images[["image_id", "file_name", "species_id", "species_name"]].copy()
     predictions["predicted_species"] = prediction
     predictions["predicted_species_name"] = [species_names[str(value)] for value in prediction]
     predictions["species_correct"] = predictions.species_id == prediction
@@ -212,11 +225,14 @@ def train_classifiers(cfg):
     ranked = np.argsort(-probabilities, axis=1, kind="stable")[:, :min(5, len(best.classes_))]
     for rank in range(ranked.shape[1]):
         predictions[f"top_{rank+1}_species"] = best.classes_[ranked[:, rank]]
-        predictions[f"top_{rank+1}_probability"] = probabilities[np.arange(len(test)), ranked[:, rank]]
+        predictions[f"top_{rank+1}_probability"] = probabilities[
+            np.arange(len(test_images)), ranked[:, rank]
+        ]
     predictions.to_csv(out / "test_predictions.csv", index=False)
     write_json(out / "selection.json", {"candidate": chosen, "representation": eligible.iloc[0].representation,
                "vectors_sha256": schema["vectors_sha256"], "classes": best.classes_.tolist(),
-               "classifier_config": settings, "seed": cfg["seed"]})
+               "classifier_config": settings, "rotation_angles": settings.get("rotation_angles", [0]),
+               "rotation_pooling": "mean_class_probability_per_original_image", "seed": cfg["seed"]})
     print(
         f"TEST ({chosen}): species accuracy={final['accuracy']:.3f}, "
         f"genus accuracy={final['genus_accuracy']:.3f}, species F1 macro={final['f1_macro']:.3f}, "

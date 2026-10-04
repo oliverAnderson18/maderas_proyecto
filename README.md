@@ -120,6 +120,22 @@ python evaluate_external.py <experimento>
 python -m streamlit run external_evaluation_app.py -- --experiment <experimento>
 ```
 
+### Rotation augmentation and probability pooling
+
+Set the rotations before starting a new experiment:
+
+```yaml
+classifier:
+  rotation_angles: [0, 90, 180, 270]
+```
+
+`extract` creates one feature row per configured rotation after the original images
+have already been assigned to train, validation and test. `train-classifiers` fits on
+all training views. Train, validation, test, external evaluation and `predict` average
+the class probabilities of the four views and produce one result per original image.
+Use `rotation_angles: [0]` for the previous single-orientation behaviour. Changing
+the rotations requires a new `run_dir` and a new `extract`/`train-classifiers` run.
+
 Las etapas no sobrescriben experimentos existentes. Para cambiar el filtro, los
 splits o repetir la comparación usa otro `run_dir`, por ejemplo
 `artifacts/area_0001_seed42`. `audit-data` escribe en `data_audit/` y no sustituye
@@ -259,8 +275,9 @@ After predicting the numbered images, compare them with the labelled Excel file 
 python evaluate_external.py experiment_area_filter_0.001
 ```
 
-The command extracts each external image once and evaluates every saved YOLO, DINO
-and fusion RF/SVM candidate. Each model receives its own
+The command extracts every configured rotation of each external image and evaluates
+every saved YOLO, DINO and fusion RF/SVM candidate. Probabilities are averaged per
+original image before calculating metrics. Each model receives its own
 `external_evaluation/<candidate>/summary.json` and `external_predictions.csv`.
 The root evaluation folder also contains a combined summary and model comparison.
 The CSV reports confidence, whether the true species appears in top-k, its position

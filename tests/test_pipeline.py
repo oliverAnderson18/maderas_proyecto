@@ -21,7 +21,7 @@ import yaml
 from maderas.common import load_config, read_json, file_hash, write_json, dataset_metadata
 from maderas.prepare import annotation_polygons, filtered_labels, polygon_area, prepare
 from maderas.splits import balanced_splits, quotas, species_quotas
-from maderas.classify import BlockFeatures, pooled_predictions, train_classifiers
+from maderas.classify import BlockFeatures, train_classifiers
 from maderas.analyze import analyze
 from maderas.features import anatomy_vector
 from maderas.xlsx import load_species_ids
@@ -70,7 +70,6 @@ def fixture(directory):
     cfg["data"]["eutr_species_xlsx"] = None
     cfg["split"]["balance_attempts"] = 20
     cfg["classifier"].update(rf_trees=15, n_jobs=1)
-    cfg["classifier"]["rotation_angles"] = [0]
     cfg["yolo"].update(epochs=1, imgsz=64, batch=2, device="cpu", amp=False, patience=1)
     path = directory / "config.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -204,21 +203,6 @@ class PipelineTests(unittest.TestCase):
         transform.transform(pd.DataFrame({"yolo_a": [1000.], "dino_a": [-2000.]}))
         np.testing.assert_array_equal(transform.blocks_[0][1].mean_, before)
 
-    def test_rotation_probabilities_are_pooled_per_original_image(self):
-        frame = pd.DataFrame({
-            "image_id": ["a", "a", "b", "b"],
-            "species_id": ["0001", "0001", "0002", "0002"],
-            "dino_probability": [.8, .4, .3, .1],
-        })
-        model = SimpleNamespace(classes_=np.asarray(["0001", "0002"]))
-        model.predict_proba = lambda values: np.column_stack([
-            values.dino_probability, 1 - values.dino_probability
-        ])
-        images, predictions, probabilities = pooled_predictions(model, frame)
-        self.assertEqual(images.image_id.tolist(), ["a", "b"])
-        self.assertEqual(predictions.tolist(), ["0001", "0002"])
-        np.testing.assert_allclose(probabilities, [[.6, .4], [.2, .8]])
-
     def test_verification_reports_are_scoped_to_each_experiment(self):
         """Audit and preparation export reports without changing another experiment."""
         with test_directory() as directory:
@@ -254,25 +238,18 @@ class PipelineTests(unittest.TestCase):
             manifest = pd.read_csv(out / "dataset/manifest.csv", dtype={"species_id": str, "image_id": str})
             self.assertEqual(manifest.groupby(["species_id", "split"]).size().min(), 1)
             self.assertFalse((out / "dataset/data.yaml").read_text().find("images/train") == -1)
-            # Informative synthetic descriptors test four-view pooling without neural networks.
-            rotation_angles = [0, 90, 180, 270]
-            cfg["classifier"]["rotation_angles"] = rotation_angles
-            expanded = manifest.loc[manifest.index.repeat(len(rotation_angles))].reset_index(drop=True)
-            expanded["rotation_deg"] = np.tile(rotation_angles, len(manifest))
+            # Informative synthetic descriptors test the tabular stages without neural networks.
             rng = np.random.default_rng(10)
-            ids = expanded.species_id.astype(int).to_numpy() - 1
-            yolo = np.eye(3)[ids] + rng.normal(0, .015, (len(expanded), 3))
-            dino = np.eye(3)[ids] + rng.normal(0, .015, (len(expanded), 3))
+            ids = manifest.species_id.astype(int).to_numpy() - 1
+            yolo = np.eye(3)[ids] + rng.normal(0, .015, (18, 3))
+            dino = np.eye(3)[ids] + rng.normal(0, .015, (18, 3))
             columns = [f"yolo_{i}" for i in range(3)] + [f"dino_{i}" for i in range(3)]
-            vectors = expanded[[
-                "image_id", "file_name", "species_id", "species_name", "split", "rotation_deg"
-            ]].copy()
+            vectors = manifest[["image_id", "file_name", "species_id", "species_name", "split"]].copy()
             vectors[columns] = np.concatenate([yolo, dino], axis=1)
             features = out / "features"
             features.mkdir()
             vectors.to_csv(features / "vectors.csv", index=False)
             write_json(features / "schema.json", {"columns": columns,
-                       "rotation_angles": rotation_angles,
                        "manifest_sha256": dataset_metadata(cfg)["manifest_sha256"],
                        "vectors_sha256": file_hash(features / "vectors.csv")})
             result = train_classifiers(cfg)

@@ -16,9 +16,6 @@ class Predictor:
         self.selection = read_json(run_path(cfg, "classifiers", "selection.json"))
         if self.schema["vectors_sha256"] != self.selection["vectors_sha256"]:
             raise ValueError("The classifier was trained with other vectors.")
-        self.rotation_angles = self.schema.get("rotation_angles", [0])
-        if cfg["classifier"].get("rotation_angles", [0]) != self.rotation_angles:
-            raise ValueError("The configured rotations differ from those used to train the classifier.")
         if file_hash(trained_weights(cfg)) != self.schema["yolo_sha256"]:
             raise ValueError("The YOLO weights differ from those used to extract the vectors.")
         for key in ("filter", "yolo", "dino"):
@@ -31,18 +28,15 @@ class Predictor:
         self.species_map = read_json(cfg["data"]["species_map"]) if cfg["data"].get("species_map") else {}
 
     def predict(self, image_path, top_k=5):
-        a, b = self.extractor.batch([image_path], self.rotation_angles)
+        a, b = self.extractor.batch([image_path])
         columns = anatomy_columns(len(self.extractor.class_names)) + [f"dino_{i:03d}" for i in range(b.shape[1])]
         if columns != self.schema["columns"]:
             raise ValueError("The vector schema does not match the training.")
         frame = pd.DataFrame(np.concatenate([a, b], axis=1), columns=columns)
-        probabilities = self.pipeline.predict_proba(frame).mean(axis=0)
+        probabilities = self.pipeline.predict_proba(frame)[0]
         ranking = np.argsort(-probabilities, kind="stable")[:top_k]
-        predicted = self.pipeline.classes_[int(np.argmax(probabilities))]
         return {"image": str(image_path), "model": self.selection["candidate"],
-                "rotation_angles": self.rotation_angles,
-                "rotation_pooling": "mean_class_probability",
-                "predicted_species": str(predicted),
+                "predicted_species": str(self.pipeline.predict(frame)[0]),
                 "top_k": [{"species_id": str(self.pipeline.classes_[i]),
                            "species_name": self.species_map.get(str(self.pipeline.classes_[i]), str(self.pipeline.classes_[i])),
                            "probability": float(probabilities[i])} for i in ranking]}

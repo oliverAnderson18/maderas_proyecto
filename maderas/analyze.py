@@ -36,10 +36,6 @@ def matrix_plot(matrix, labels, path, title, vmin=None, vmax=None):
 
 def analyze(cfg):
     frame, schema = load_vectors(cfg)
-    # Similarity reports stay image-based; augmented rotations are classifier
-    # training views, not independent biological samples.
-    if "rotation_deg" in frame:
-        frame = frame[frame.rotation_deg == 0].copy()
     train = frame[frame.split == "train"].copy()
     selected = frame[frame.split == cfg["analysis"]["split"]].copy().reset_index(drop=True)
     if len(selected) < 2:

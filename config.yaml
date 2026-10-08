@@ -34,7 +34,6 @@ dino:
   batch: 8
 classifier:
   select_representation: fusion  # fusion, yolo, dino or auto
-  rotation_angles: [0, 90, 180, 270]  # Train on every view and average probabilities per original image.
   rf_trees: 300
   svm_c: 10.0
   n_jobs: -1

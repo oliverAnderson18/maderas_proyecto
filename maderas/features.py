@@ -89,45 +89,26 @@ class Extractor:
             transforms.CenterCrop(size), transforms.ToTensor(),
             transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
 
-    def batch(self, paths, rotation_angles=(0,)):
+    def batch(self, paths):
         """
-        Extract DINOv2 and YOLO11 vectors for every requested view.
-
-        Rows are returned in path-major order: all rotations of the first image,
-        followed by all rotations of the second image. Processing one angle at a
-        time keeps GPU memory bounded by the configured image batch size.
+        Extracts DINOv2 and YOLO11 vectors at the same time
         """
         import torch
         settings = self.cfg["yolo"]
-        angles = tuple(int(value) % 360 for value in rotation_angles)
-        if not paths or not angles:
-            raise ValueError("At least one image and rotation are required.")
-        yolo_by_angle, dino_by_angle = [], []
-        for angle in angles:
-            images = []
-            for path in paths:
-                with Image.open(path) as source:
-                    image = ImageOps.exif_transpose(source).convert("RGB")
-                    images.append(image.rotate(angle, expand=False))
-            results = self.yolo.predict(
-                # Ultralytics treats numpy inputs as OpenCV BGR images.
-                source=[np.asarray(image)[:, :, ::-1].copy() for image in images], imgsz=settings["imgsz"],
-                conf=settings["confidence"], iou=settings["iou"], max_det=settings["max_det"],
-                device=self.device_arg, retina_masks=True, verbose=False, save=False,
-            )
-            yolo_by_angle.append(np.stack([
-                anatomy_vector(result, len(self.class_names), self.cfg["filter"]["min_area_fraction"])
-                for result in results
-            ]))
-            tensors = [self.transform(image) for image in images]
-            with torch.inference_mode():
-                dino = self.dino(torch.stack(tensors).to(self.device)).float().cpu().numpy()
-            if dino.ndim != 2 or dino.shape[0] != len(paths):
-                raise ValueError("DINOv2 has not returned a descriptor per image.")
-            dino_by_angle.append(dino)
-        # (rotation, image, feature) -> (image, rotation, feature) -> rows
-        yolo_vectors = np.stack(yolo_by_angle, axis=0).transpose(1, 0, 2).reshape(len(paths) * len(angles), -1)
-        dino_vectors = np.stack(dino_by_angle, axis=0).transpose(1, 0, 2).reshape(len(paths) * len(angles), -1)
+        results = self.yolo.predict(source=[str(p) for p in paths], imgsz=settings["imgsz"],
+                                    conf=settings["confidence"], iou=settings["iou"],
+                                    max_det=settings["max_det"], device=self.device_arg,
+                                    retina_masks=True, verbose=False, save=False)
+        yolo_vectors = np.stack([anatomy_vector(r, len(self.class_names), self.cfg["filter"]["min_area_fraction"])
+                                 for r in results])
+        tensors = []
+        for path in paths:
+            with Image.open(path) as image:
+                tensors.append(self.transform(ImageOps.exif_transpose(image).convert("RGB")))
+        with torch.inference_mode():
+            dino_vectors = self.dino(torch.stack(tensors).to(self.device)).float().cpu().numpy()
+        if dino_vectors.ndim != 2 or dino_vectors.shape[0] != len(paths):
+            raise ValueError("DINOv2 has not returned a descriptor per image.")
         return yolo_vectors, dino_vectors
 
 
@@ -136,20 +117,14 @@ def extract(cfg):
     if run_path(cfg, "features").exists():
         raise FileExistsError("run_dir already has vectors; use a new experiment.")
     extractor = Extractor(cfg)
-    yolo, dino, metadata = [], [], []
-    rotation_angles = cfg["classifier"].get("rotation_angles", [0])
+    yolo, dino = [], []
     batch_size = min(int(cfg["dino"]["batch"]), int(cfg["yolo"]["batch"]))
     if batch_size < 1:
         raise ValueError("Batches must be positive.")
     for start in range(0, len(frame), batch_size):
         rows = frame.iloc[start:start + batch_size]
-        a, b = extractor.batch(rows.image_path.tolist(), rotation_angles)
+        a, b = extractor.batch(rows.image_path.tolist())
         yolo.append(a); dino.append(b)
-        repeated = rows[["image_id", "file_name", "species_id", "species_name", "split"]].loc[
-            rows.index.repeat(len(rotation_angles))
-        ].reset_index(drop=True)
-        repeated["rotation_deg"] = np.tile(rotation_angles, len(rows))
-        metadata.append(repeated)
         print(f"Vectors: {min(start + batch_size, len(frame))}/{len(frame)}", flush=True)
     yolo, dino = np.concatenate(yolo), np.concatenate(dino)
     columns = anatomy_columns(len(extractor.class_names)) + [f"dino_{i:03d}" for i in range(dino.shape[1])]
@@ -157,14 +132,12 @@ def extract(cfg):
     if not np.isfinite(values).all():
         raise ValueError("Vectors contain NaN/Inf.")
     out = fresh_directory(run_path(cfg, "features"))
-    vectors = pd.concat([pd.concat(metadata, ignore_index=True),
+    vectors = pd.concat([frame[["image_id", "file_name", "species_id", "species_name", "split"]].reset_index(drop=True),
                          pd.DataFrame(values, columns=columns)], axis=1)
     vectors.to_csv(out / "vectors.csv", index=False)
     write_json(out / "schema.json", {"columns": columns, "class_names": extractor.class_names,
                "yolo_dimensions": yolo.shape[1], "dino_dimensions": dino.shape[1],
                "fusion_dimensions": values.shape[1], "yolo_stats": list(STATS),
-               "rotation_angles": rotation_angles,
-               "rotation_note": "Splits precede rotations; probabilities are pooled per original image.",
                "area_note": "Area fraction per instance; area_sum can exceed 1 if there are overlaps.",
                "dino_preprocess": "RGB, resize the short side to 256/224*size, center crop to size, ImageNet mean/std.",
                "manifest_sha256": dataset_metadata(cfg)["manifest_sha256"],
@@ -187,16 +160,8 @@ def load_vectors(cfg):
     if schema["vectors_sha256"] != file_hash(vectors_path):
         raise ValueError("vectors.csv has been modified after extraction.")
     frame = pd.read_csv(vectors_path, dtype={"species_id": str, "image_id": str})
-    angles = schema.get("rotation_angles", [0])
-    configured = cfg["classifier"].get("rotation_angles", [0])
-    if angles != configured:
-        raise ValueError("The configured rotations differ from those used to extract the vectors.")
-    if "rotation_deg" not in frame:
-        frame["rotation_deg"] = 0
-    source = manifest(cfg)[["image_id", "species_id", "split"]]
-    expected = source.loc[source.index.repeat(len(angles))].reset_index(drop=True)
-    expected["rotation_deg"] = np.tile(angles, len(source))
-    if not frame[["image_id", "species_id", "split", "rotation_deg"]].equals(expected):
+    expected = manifest(cfg)[["image_id", "species_id", "split"]].reset_index(drop=True)
+    if not frame[["image_id", "species_id", "split"]].equals(expected):
         raise ValueError("Metadata of vectors.csv doesn't match manifesto.")
     if not np.isfinite(frame[schema["columns"]].to_numpy()).all():
         raise ValueError("Non infinite values in the vector.")

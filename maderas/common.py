@@ -65,16 +65,6 @@ def load_config(path):
         raise ValueError("missing_images: use skip or error.")
     if cfg["dino"]["image_size"] % 14:
         raise ValueError("dino.image_size must be a multiple of 14.")
-    angles = cfg["classifier"].setdefault("rotation_angles", [0])
-    if (not isinstance(angles, list) or not angles or
-            any(isinstance(value, bool) or not isinstance(value, int) for value in angles)):
-        raise ValueError("classifier.rotation_angles must be a non-empty list of integer angles.")
-    normalized_angles = [value % 360 for value in angles]
-    if len(set(normalized_angles)) != len(normalized_angles):
-        raise ValueError("classifier.rotation_angles contains duplicate rotations.")
-    if 0 not in normalized_angles or any(value not in (0, 90, 180, 270) for value in normalized_angles):
-        raise ValueError("classifier.rotation_angles must include 0 and only use 0, 90, 180 or 270 degrees.")
-    cfg["classifier"]["rotation_angles"] = normalized_angles
     if cfg["analysis"]["split"] not in ("train", "val", "test"):
         raise ValueError("analysis.split must be train, val or test.")
     return cfg

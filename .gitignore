@@ -9,6 +9,7 @@ artifacts/*
 data/
 weights/
 test_images/
+test_images_ext/
 
 *.pt
 *.joblib

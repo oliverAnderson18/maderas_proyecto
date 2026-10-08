@@ -290,3 +290,36 @@ Audit and preparation reports are also saved in `<run_dir>/verification/`.
 Each successful `audit-data` or `prepare` run refreshes the three reports there;
 reports under `data_audit/` and `dataset/` remain in their original locations.
 The root `verification/` folder contains historical construction results only.
+
+### Controlled DINO image transformations
+
+Set `augment.mode` to a list such as `[flip, scale, color]`; `[]` disables all
+transformations. A single name (for example `flip`) remains accepted for older
+configs. Transformations run in this order: random scale crop, sampled flip,
+random color change, CLAHE, grayscale. `augment.flip_types` lists allowed
+reflections (`horizontal`, `vertical`, `both`); one is sampled per augmented copy.
+Any combination containing `flip`, `scale`, or `color` generates exactly one
+additional DINO view per training image; there is no copies parameter. Validation,
+internal test and external images receive no random augmentation. The classifier
+sees original and augmented DINO vectors, while the YOLO anatomy vector of each
+augmented view is reused from its original image. This tests the visual descriptor,
+not new YOLO training augmentation.
+
+`equalize` (CLAHE on Lab luminance) and/or `grayscale` are applied to DINO inputs
+consistently at extraction and inference,
+including validation, internal test and external prediction. YOLO still receives
+the original RGB input and is trained as before. Keep `classifier.select_representation:
+dino` when isolating the effect of these transformations. Change `run_dir` for
+each experiment and run `prepare`, `train-yolo`, `extract`, and
+`train-classifiers` again. These settings do not add or remove training photos.
+Do not choose the winning setting using the final external test; compare on
+validation first and reserve external evaluation for a final check.
+
+`dino.tiles: 1` retains the existing resize and center crop. Values above 1 divide
+the complete image into a `tiles` by `tiles` non-overlapping grid. As in the
+reference ZIP, each tile's shorter side is resized to `dino.image_size`, then
+its center is cropped to `image_size` by `image_size`. DINO encodes the tiles and their descriptors are
+averaged into one descriptor per image. The same procedure is used for all splits,
+training augmentations and external prediction. Tiling affects only DINO, not YOLO;
+start with `tiles: 2` because `tiles: 4` requires 16 DINO passes per rotation and
+image. Use a new run directory whenever `dino.tiles` changes.

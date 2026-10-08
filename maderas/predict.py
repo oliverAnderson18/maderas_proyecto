@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 
 from .common import read_json, run_path, file_hash
+from .augment import same_augmentation
 from .features import Extractor, anatomy_columns, model_hash
 from .segment import trained_weights
 
@@ -19,10 +20,15 @@ class Predictor:
         self.rotation_angles = self.schema.get("rotation_angles", [0])
         if cfg["classifier"].get("rotation_angles", [0]) != self.rotation_angles:
             raise ValueError("The configured rotations differ from those used to train the classifier.")
+        if not same_augmentation(self.schema.get("augment"), cfg):
+            raise ValueError("The configured image transformation differs from training.")
         if file_hash(trained_weights(cfg)) != self.schema["yolo_sha256"]:
             raise ValueError("The YOLO weights differ from those used to extract the vectors.")
         for key in ("filter", "yolo", "dino"):
-            if cfg[key] != self.schema["extraction_config"][key]:
+            saved = dict(self.schema["extraction_config"][key])
+            if key == "dino":
+                saved.setdefault("tiles", 1)
+            if cfg[key] != saved:
                 raise ValueError(f"Configuration {key} It differs from the extraction used for training.")
         self.extractor = Extractor(cfg)
         if model_hash(self.extractor.dino) != self.schema["dino_sha256"]:

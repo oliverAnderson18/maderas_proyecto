@@ -16,7 +16,7 @@ from sklearn.preprocessing import StandardScaler, normalize
 from sklearn.svm import SVC
 
 from .common import fresh_directory, run_path, write_json
-from .features import load_vectors
+from .features import load_augmented, load_vectors
 
 
 def scientific_genus(species_name):
@@ -124,6 +124,10 @@ def train_classifiers(cfg):
     if not all(mask.any() for mask in masks.values()):
         raise ValueError("TAll three splits are needed to train/validate")
     train = frame.loc[masks["train"]]
+    augmented = load_augmented(cfg, frame, schema)
+    fit_train = train if augmented is None else pd.concat(
+        [train, augmented[frame.columns]], ignore_index=True
+    )
     val = frame.loc[masks["val"]]
     test = frame.loc[masks["test"]]
     species_names = species_name_mapping(frame)
@@ -145,7 +149,7 @@ def train_classifiers(cfg):
         for family, estimator in candidates.items():
             name = f"{representation}_{family}"
             pipeline = Pipeline([("features", BlockFeatures(representation)), ("model", estimator)])
-            pipeline.fit(train, train.species_id)
+            pipeline.fit(fit_train, fit_train.species_id)
             train_images, train_prediction, train_probabilities = pooled_predictions(pipeline, train)
             train_score = metrics(
                 train_images.species_id, train_prediction, train_probabilities, pipeline.classes_, species_names

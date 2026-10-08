@@ -10,6 +10,7 @@ data/
 weights/
 test_images/
 test_images_ext/
+test_images_genero/
 
 *.pt
 *.joblib

@@ -1,4 +1,4 @@
-"""Evaluate every saved classifier against an external labelled Excel file."""
+"""Evaluate saved classifiers against an Excel file or species-coded filenames."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import zipfile
 import joblib
 import numpy as np
 import pandas as pd
+from PIL import Image, ImageOps
 
 
 ROOT = Path(__file__).resolve().parent
@@ -154,6 +155,42 @@ def load_truth(excel_path, sheet):
     return frame[["number", "true_species_id", "true_species_name"]].sort_values("number")
 
 
+def load_truth_from_filenames(images_dir, species_names):
+    """Use the leading four-digit species ID in names such as 0005-1.jpg."""
+    allowed = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+    if not images_dir.is_dir():
+        raise FileNotFoundError(f"External image directory does not exist: {images_dir}")
+    paths = sorted(
+        (path for path in images_dir.iterdir() if path.is_file() and path.suffix.lower() in allowed),
+        key=lambda path: path.name.casefold(),
+    )
+    rows, selected_paths = [], []
+    invalid, unknown = [], []
+    for path in paths:
+        match = re.match(r"^(\d{4})[-_]", path.stem)
+        if match is None:
+            invalid.append(path.name)
+            continue
+        species_id = normalize_species_id(match.group(1))
+        if species_id not in species_names:
+            unknown.append(f"{path.name} ({species_id})")
+            continue
+        number = len(rows) + 1
+        rows.append({"number": number, "true_species_id": species_id,
+                     "true_species_name": species_names[species_id]})
+        selected_paths.append(path)
+    if invalid:
+        raise ValueError(
+            "Image names must start with a four-digit species ID followed by '-' or '_': "
+            f"{invalid[:10]}"
+        )
+    if unknown:
+        raise ValueError(f"Species IDs are absent from especies.json: {unknown[:10]}")
+    if not rows:
+        raise ValueError(f"No labelled images were found in {images_dir}")
+    return pd.DataFrame(rows), selected_paths
+
+
 def prediction_number(path, payload):
     """Obtain the image number from the original image path or JSON file name."""
     candidates = [Path(str(payload.get("image", ""))).stem, path.stem]
@@ -217,7 +254,7 @@ def find_numbered_images(images_dir, numbers):
     return [indexed[number] for number in numbers]
 
 
-def extract_external_vectors(config, schema, paths, numbers, batch_size):
+def extract_external_vectors(config, schema, paths, numbers, batch_size, include_yolo=True):
     """Extract every configured rotation once for all classifier candidates."""
     from maderas.features import Extractor, anatomy_columns
 
@@ -227,22 +264,42 @@ def extract_external_vectors(config, schema, paths, numbers, batch_size):
     for start in range(0, len(paths), batch_size):
         batch_paths = paths[start:start + batch_size]
         batch_numbers = numbers[start:start + batch_size]
-        yolo, dino = extractor.batch(batch_paths, rotation_angles)
-        yolo_parts.append(yolo)
+        if include_yolo:
+            yolo, dino = extractor.batch(batch_paths, rotation_angles)
+            yolo_parts.append(yolo)
+        else:
+            dino_by_angle = []
+            for angle in rotation_angles:
+                images = []
+                for path in batch_paths:
+                    with Image.open(path) as source:
+                        image = ImageOps.exif_transpose(source).convert("RGB")
+                        images.append(image.rotate(angle, expand=False))
+                dino_by_angle.append(extractor.dino_vectors(images))
+            dino = np.stack(dino_by_angle, axis=0).transpose(1, 0, 2).reshape(
+                len(batch_paths) * len(rotation_angles), -1
+            )
         dino_parts.append(dino)
         metadata.append(pd.DataFrame({
             "external_number": np.repeat(batch_numbers, len(rotation_angles)),
             "rotation_deg": np.tile(rotation_angles, len(batch_paths)),
         }))
         print(f"External vectors: {min(start + batch_size, len(paths))}/{len(paths)}", flush=True)
-    yolo = np.concatenate(yolo_parts)
     dino = np.concatenate(dino_parts)
-    columns = anatomy_columns(len(extractor.class_names)) + [f"dino_{i:03d}" for i in range(dino.shape[1])]
-    if columns != schema["columns"]:
+    dino_columns = [f"dino_{i:03d}" for i in range(dino.shape[1])]
+    if include_yolo:
+        yolo = np.concatenate(yolo_parts)
+        columns = anatomy_columns(len(extractor.class_names)) + dino_columns
+        values = np.concatenate([yolo, dino], axis=1)
+    else:
+        columns = dino_columns
+        values = dino
+    expected = schema["columns"] if include_yolo else [name for name in schema["columns"] if name.startswith("dino_")]
+    if columns != expected:
         raise ValueError("External vector columns do not match the experiment feature schema.")
     return pd.concat([
         pd.concat(metadata, ignore_index=True),
-        pd.DataFrame(np.concatenate([yolo, dino], axis=1), columns=columns),
+        pd.DataFrame(values, columns=columns),
     ], axis=1)
 
 
@@ -383,39 +440,60 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("experiment", help="Experiment directory name inside artifacts/")
     parser.add_argument("--xlsx", type=Path, help="Optional labelled Excel path")
+    parser.add_argument("--labels-from-filenames", action="store_true",
+                        help="Read the four-digit species ID at the start of each image filename")
     parser.add_argument("--sheet", default="ordenadas", help="Excel sheet containing the ground truth")
     parser.add_argument("--top-k", type=int, default=5, help="Number of candidates to evaluate")
     parser.add_argument("--images-dir", type=Path, default=ROOT / "test_images",
                         help="Directory containing images named 1.jpg, 2.jpg, and so on")
     parser.add_argument("--batch", type=int, default=4, help="Batch size for YOLO and DINOv2 extraction")
+    parser.add_argument("--models", nargs="+", help="Classifier candidates to evaluate, e.g. dino_rf dino_svm")
     args = parser.parse_args()
     if args.top_k < 1:
         parser.error("--top-k must be at least 1")
     if args.batch < 1:
         parser.error("--batch must be at least 1")
+    if args.labels_from_filenames and args.xlsx:
+        parser.error("--labels-from-filenames cannot be combined with --xlsx")
 
     experiment_dir = ROOT / "artifacts" / args.experiment
     if not experiment_dir.is_dir():
         raise FileNotFoundError(f"Experiment does not exist: {experiment_dir}")
-    excel_path = find_excel(ROOT / "data" / "raw_selected", args.xlsx)
     selection_path = experiment_dir / "classifiers" / "selection.json"
     if not selection_path.is_file():
         raise FileNotFoundError(f"Classifier selection does not exist: {selection_path}")
     selection = json.loads(selection_path.read_text(encoding="utf-8-sig"))
-    truth = load_truth(excel_path, args.sheet)
-    numbers = truth.number.tolist()
-    paths = find_numbered_images(args.images_dir.resolve(), numbers)
+    available_paths = {
+        path.stem: path for path in sorted((experiment_dir / "classifiers").glob("*_*.joblib"))
+        if path.name != "best.joblib"
+    }
+    requested_models = args.models or sorted(available_paths)
+    missing_models = sorted(set(requested_models) - set(available_paths))
+    if missing_models:
+        raise FileNotFoundError(f"Classifier candidates do not exist: {missing_models}")
+    model_paths = [available_paths[name] for name in requested_models]
+    if not model_paths:
+        raise FileNotFoundError(f"No classifier candidate files were found in {experiment_dir / 'classifiers'}")
     config, schema = load_experiment_config(experiment_dir)
     species_names = load_species_names(config)
-    vectors = extract_external_vectors(config, schema, paths, numbers, args.batch)
+    images_dir = args.images_dir.resolve()
+    if args.labels_from_filenames:
+        if not species_names:
+            raise FileNotFoundError("The experiment does not provide a usable especies.json mapping.")
+        truth, paths = load_truth_from_filenames(images_dir, species_names)
+        excel_path = "filename prefix validated with especies.json"
+        sheet = None
+    else:
+        excel_path = find_excel(ROOT / "data" / "raw_selected", args.xlsx)
+        truth = load_truth(excel_path, args.sheet)
+        paths = find_numbered_images(images_dir, truth.number.tolist())
+        sheet = args.sheet
+    numbers = truth.number.tolist()
+    include_yolo = any(not name.startswith("dino_") for name in requested_models)
+    vectors = extract_external_vectors(config, schema, paths, numbers, args.batch, include_yolo=include_yolo)
 
     output_dir = experiment_dir / "external_evaluation"
     output_dir.mkdir(parents=True, exist_ok=True)
-    model_paths = sorted((experiment_dir / "classifiers").glob("*_*.joblib"))
-    model_paths = [path for path in model_paths if path.name != "best.joblib"]
-    if not model_paths:
-        raise FileNotFoundError(f"No classifier candidate files were found in {experiment_dir / 'classifiers'}")
-
     summaries, details, comparison = {}, [], []
     for model_path in model_paths:
         candidate = model_path.stem
@@ -425,7 +503,7 @@ def main():
         )
         detail = evaluate(truth, predictions, trained_classes, args.top_k)
         summary = build_summary(
-            args.experiment, excel_path, args.sheet, truth, predictions, [], detail, args.top_k
+            args.experiment, excel_path, sheet, truth, predictions, [], detail, args.top_k
         )
         summaries[candidate] = summary
         detail.insert(0, "candidate", candidate)

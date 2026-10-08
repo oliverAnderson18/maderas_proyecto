@@ -41,7 +41,7 @@ classifier:
   n_jobs: -1
 augment:
   mode: []  # Any combination of flip, scale, color, equalize, grayscale; [] disables all
-  flip_types: [horizontal, vertical, both]  # Allowed reflections; one is sampled per copy
+  flip_types: [horizontal, vertical, both]  # Allowed reflections; one is sampled per copy. Values: horizontal, vertical, both
   scale_range: [0.7, 0.9]  # Fraction of width/height retained by random crop
   brightness: 0.2  # Maximum relative change for color mode
   contrast: 0.2

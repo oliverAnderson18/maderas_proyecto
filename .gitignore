@@ -9,8 +9,11 @@ artifacts/*
 data/
 weights/
 test_images/
+<<<<<<< HEAD
 test_images_ext/
 test_images_genero/
+=======
+>>>>>>> parent of 694dd06 (added flips, scale changes, colour changes, hist. equalisation, tilling and clahe)
 
 *.pt
 *.joblib

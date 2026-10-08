@@ -31,14 +31,14 @@ dino:
   repo: facebookresearch/dinov2:main
   model: dinov2_vits14
   image_size: 224
-  tiles: 1  # 1=center crop; 2=2x2 grid; 3=3x3 grid, mean DINO descriptor
   batch: 8
 classifier:
   select_representation: fusion  # fusion, yolo, dino or auto
-  rotation_angles: [0, 90, 180, 270]  # Train on every view and average probabilities per original image. Must always include 0.
+  rotation_angles: [0, 90, 180, 270]  # Train on every view and average probabilities per original image.
   rf_trees: 300
   svm_c: 10.0
   n_jobs: -1
+<<<<<<< HEAD
 augment:
   mode: []  # Any combination of flip, scale, color, equalize, grayscale; [] disables all
   flip_types: [horizontal, vertical, both]  # Allowed reflections; one is sampled per copy. Values: horizontal, vertical, both
@@ -49,5 +49,7 @@ augment:
   channel_gain: 0.1  # Independent per-channel gain for color mode
   clahe_clip_limit: 2.0  # Only for equalize mode
   clahe_tile_grid: 8
+=======
+>>>>>>> parent of 694dd06 (added flips, scale changes, colour changes, hist. equalisation, tilling and clahe)
 analysis:
   split: test

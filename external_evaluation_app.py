@@ -52,12 +52,6 @@ def available_experiments():
 def available_models(experiment):
     """Find evaluated classifier candidates for one experiment."""
     directory = ARTIFACTS / experiment / "external_evaluation"
-    comparison = directory / "model_comparison.csv"
-    if comparison.is_file():
-        candidates = pd.read_csv(comparison).candidate.astype(str).tolist()
-        return [candidate for candidate in candidates
-                if (directory / candidate / "external_predictions.csv").is_file()
-                and (directory / candidate / "summary.json").is_file()]
     return sorted(
         path.name
         for path in directory.iterdir()

@@ -34,8 +34,23 @@ dino:
   batch: 8
 classifier:
   select_representation: fusion  # fusion, yolo, dino or auto
+  rotation_angles: [0, 90, 180, 270]
+
   rf_trees: 300
-  svm_c: 10.0
+  rf_max_depth: 20
+  rf_min_samples_leaf: 2
+  rf_max_features: sqrt
+  rf_class_weight: balanced_subsample
+
+  svm_c: 1 # penalizes train errors
+  svm_kernel: rbf # or linear
+  svm_gamma: scale 
+  svm_class_weigth: balanced
+
+  n_neighbors: 5
+  knn_weights: uniform
+  knn_algorithm: brute
   n_jobs: -1
+
 analysis:
   split: test

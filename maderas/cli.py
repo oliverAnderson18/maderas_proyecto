@@ -17,7 +17,7 @@ def main():
     """
     parser = argparse.ArgumentParser(description="Clean pipeline YOLO11 + DINOv2 -> RF/SVM")
     parser.add_argument("command", choices=["doctor", "audit-data", "prepare", "train-yolo", "extract", "train-classifiers", "analyze", "predict"])
-    parser.add_argument("--config", default="config.yaml", help="ll paths are resolved relative to this YAML file.")
+    parser.add_argument("--config", default="config.yaml", help="All paths are resolved relative to this YAML file.")
     parser.add_argument("--resume", action="store_true", help="Resumes exclusively train-yolo")
     parser.add_argument("--image", type=Path, help="New image for prediction")
     parser.add_argument("--output", type=Path, help="Ouput JSON for prediction")
@@ -34,6 +34,14 @@ def main():
         print(json.dumps({"raw_dir": str(raw), "run_dir": cfg["run_dir"], "cuda": torch.cuda.is_available(),
                           "versions": runtime_versions()}, indent=2, ensure_ascii=False))
     elif args.command in ("prepare", "audit-data"):
+        """
+        audit-data is an optional inspection step. It applies the same filtering
+        and split assignment as prepare, but does not create the dataset images
+        or YOLO label files. It saves reports so that excluded species, missing
+        images, annotation filtering, and split distributions can be reviewed
+        before building the dataset. Running prepare directly is sufficient
+        to continue the pipeline.
+        """
         from .prepare import prepare
         prepare(cfg, audit_only=args.command == "audit-data")
     elif args.command == "train-yolo":

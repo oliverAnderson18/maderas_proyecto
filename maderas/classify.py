@@ -14,6 +14,7 @@ from sklearn.metrics import (accuracy_score, balanced_accuracy_score, classifica
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler, normalize
 from sklearn.svm import SVC
+from sklearn.neighbors import KNeighborsClassifier
 
 from .common import fresh_directory, run_path, write_json
 from .features import load_vectors
@@ -125,10 +126,30 @@ def train_classifiers(cfg):
     results, models = [], {}
     for representation in ("yolo", "dino", "fusion"):
         candidates = {
-            "rf": RandomForestClassifier(n_estimators=settings["rf_trees"], class_weight="balanced_subsample",
-                                          random_state=cfg["seed"], n_jobs=settings["n_jobs"]),
-            "svm": SVC(C=settings["svm_c"], kernel="rbf", gamma="scale", class_weight="balanced",
-                       probability=True, random_state=cfg["seed"]),
+            "rf": RandomForestClassifier(
+                n_estimators=settings["rf_trees"],
+                max_depth=settings["rf_max_depth"],
+                min_samples_leaf=settings["rf_min_samples_leaf"],
+                max_features=settings["rf_max_features"],
+                class_weight=settings["rf_class_weight"],
+                random_state=cfg["seed"],
+                n_jobs=settings["n_jobs"],
+            ),
+            "svm": SVC(
+                C=settings["svm_c"],
+                kernel=settings["svm_kernel"],
+                gamma=settings["svm_gamma"],
+                class_weight=settings["svm_class_weigth"],
+                probability=True,
+                random_state=cfg["seed"],
+            ),
+            "knn": KNeighborsClassifier(
+                n_neighbors=settings["n_neighbors"],
+                weights=settings["knn_weights"],
+                metric="cosine",
+                algorithm=settings["knn_algorithm"],
+                n_jobs=settings["n_jobs"],
+            ),
         }
         for family, estimator in candidates.items():
             name = f"{representation}_{family}"

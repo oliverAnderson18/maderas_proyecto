@@ -273,3 +273,47 @@ Audit and preparation reports are also saved in `<run_dir>/verification/`.
 Each successful `audit-data` or `prepare` run refreshes the three reports there;
 reports under `data_audit/` and `dataset/` remain in their original locations.
 The root `verification/` folder contains historical construction results only.
+
+## Genus Prediction by DINO Centroids
+
+An auxiliary genus prediction can be enabled without changing the species classifiers:
+
+```yaml
+genus_distance:
+  enabled: true
+  metric: cosine  # cosine, euclidean or mahalanobis
+```
+
+Only training DINO vectors fit the StandardScaler and species centroids in the L2-normalized space,
+and (for Mahalanobis) a shared Ledoit-Wolf covariance of within-species residuals.
+An image is assigned the genus of its nearest species centroid. Distances and the
+gap between the two nearest distinct genera are not probabilities; this branch
+does not detect unknown genera. Each genus needs at least one trained species.
+
+`euclidean` measures straight-line distance between the transformed image vector
+and each species centroid. It uses the same train-fitted scaling and per-image L2
+normalization, but no covariance whitening and no extra centroid normalization.
+
+`train-classifiers` also fits this branch when enabled. Existing experiments can
+reuse their vectors and species models without retraining YOLO or DINO:
+
+```powershell
+python -m maderas train-genus --config config.local.yaml
+```
+
+Results are saved separately under `artifacts/<experiment>/genus_distance/<metric>/`:
+`model.joblib`, `metadata.json`, `metrics.json`, train/val/test prediction tables,
+a per-genus report and a confusion matrix. Existing metric directories are never
+overwritten. Switch the YAML metric to train the other variant; choose it using
+validation, not the final external test. The last trained metric is recorded in
+`genus_distance/config.json` for external evaluation of older experiment snapshots.
+
+The usual external evaluation command includes the saved centroid prediction.
+An optional `--config config.local.yaml` explicitly uses that YAML's genus settings
+(its run_dir must match the requested experiment). Missing enabled models fail
+before GPU extraction. The external CSVs and viewer retain the original species
+and derived genus results, and add `predicted_genus_distance`, distance, margin,
+genus top-3, supported-genus flags and separate centroid-genus metrics. The genus
+branch is shared across all species classifiers, so its external metrics are the
+same for every RF/SVM/KNN candidate. Set `enabled: false` to disable this branch;
+use `--config` to apply that setting to external evaluation too.

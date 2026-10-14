@@ -187,11 +187,11 @@ def main():
     candidate = st.sidebar.selectbox("Model", models, index=model_index)
     detail, summary = load_evaluation(experiment, candidate)
 
-    filter_name = st.sidebar.selectbox(
-        "Images",
-        ["All", "Species correct", "Species wrong", "Genus correct, species wrong", "Genus wrong",
-         "Inside top-5", "Outside top-5", "Unsupported species"],
-    )
+    filters = ["All", "Species correct", "Species wrong", "Genus correct, species wrong", "Genus wrong",
+               "Inside top-5", "Outside top-5", "Unsupported species"]
+    if "genus_distance_correct" in detail:
+        filters += ["Centroid genus correct", "Centroid genus wrong"]
+    filter_name = st.sidebar.selectbox("Images", filters)
     filtered = detail
     if filter_name == "Species correct":
         filtered = detail[detail["prediction_correct"]]
@@ -207,6 +207,10 @@ def main():
         filtered = detail[~detail["true_species_in_top_k"]]
     elif filter_name == "Unsupported species":
         filtered = detail[~detail["species_supported"]]
+    elif filter_name == "Centroid genus correct":
+        filtered = detail[detail["genus_distance_correct"]]
+    elif filter_name == "Centroid genus wrong":
+        filtered = detail[~detail["genus_distance_correct"]]
     if filtered.empty:
         st.warning("No images match this filter.")
         st.stop()
@@ -222,12 +226,15 @@ def main():
     )
     row = detail.loc[selected_index]
 
-    metric_columns = st.columns(5)
+    has_centroids = "genus_distance_accuracy" in summary
+    metric_columns = st.columns(6 if has_centroids else 5)
     metric_columns[0].metric("Species accuracy", percentage(summary["direct_accuracy"]))
     metric_columns[1].metric("Genus accuracy", percentage(summary["direct_genus_accuracy"]))
     metric_columns[2].metric("Species top-5", percentage(summary["top_k_accuracy"]))
     metric_columns[3].metric("Supported species top-5", percentage(summary["supported_top_k_accuracy"]))
     metric_columns[4].metric("Mean top-1 confidence", percentage(summary["mean_top1_probability"]))
+    if has_centroids:
+        metric_columns[5].metric("Centroid genus accuracy", percentage(summary["genus_distance_accuracy"]))
 
     image_path = Path(row.image)
     left, right = st.columns([1, 1.35], gap="large")
@@ -249,6 +256,14 @@ def main():
         st.markdown(
             f"**Genus:** {genus_status} (`{row.true_genus}` vs. `{row.predicted_genus}`)"
         )
+        if "predicted_genus_distance" in detail:
+            status = "Correct" if bool(row.genus_distance_correct) else "Incorrect"
+            st.markdown(f"**Centroid genus ({row.genus_distance_metric}):** "
+                        f"{status} (`{row.true_genus}` vs. `{row.predicted_genus_distance}`)")
+            margin = "N/A" if pd.isna(row.genus_distance_margin) else f"{row.genus_distance_margin:.4f}"
+            st.markdown(f"**Distance:** {row.genus_distance_value:.4f} | **Distance margin:** {margin}")
+            if not bool(row.genus_distance_supported):
+                st.warning("The ground-truth genus has no training centroid.")
         st.markdown(f"**Saved top-1 confidence:** {percentage(row.top1_probability)}")
         st.markdown(
             f"**True species in saved top-5:** {'Yes' if bool(row.true_species_in_top_k) else 'No'}"
@@ -287,6 +302,11 @@ def main():
             "genus_correct", "top1_probability", "true_species_in_top_k",
             "true_species_rank", "true_species_probability", "species_supported",
         ]
+        columns += [name for name in (
+            "predicted_genus_distance", "genus_distance_correct", "genus_distance_supported",
+            "genus_distance_metric", "genus_distance_value", "genus_distance_margin",
+            "nearest_species_centroid", "genus_distance_top_1", "genus_distance_top_2", "genus_distance_top_3",
+        ) if name in detail]
         st.dataframe(detail[columns], hide_index=True, use_container_width=True)
 
 

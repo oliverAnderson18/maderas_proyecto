@@ -9,6 +9,7 @@ import uuid
 from contextlib import contextmanager
 import shutil
 from types import SimpleNamespace
+from unittest.mock import patch
 import zipfile
 
 import joblib
@@ -21,7 +22,7 @@ import yaml
 from maderas.common import load_config, read_json, file_hash, write_json, dataset_metadata
 from maderas.prepare import annotation_polygons, filtered_labels, polygon_area, prepare
 from maderas.splits import balanced_splits, quotas, species_quotas
-from maderas.classify import BlockFeatures, train_classifiers
+from maderas.classify import BlockFeatures, GenusDistance, load_genus_model, train_classifiers, train_genus
 from maderas.analyze import analyze
 from maderas.features import anatomy_vector
 from maderas.xlsx import load_species_ids
@@ -70,6 +71,7 @@ def fixture(directory):
     cfg["data"]["eutr_species_xlsx"] = None
     cfg["split"]["balance_attempts"] = 20
     cfg["classifier"].update(rf_trees=15, n_jobs=1)
+    cfg["genus_distance"]["enabled"] = False  # This fixture intentionally has no scientific names.
     cfg["yolo"].update(epochs=1, imgsz=64, batch=2, device="cpu", amp=False, patience=1)
     path = directory / "config.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -262,7 +264,7 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue({"true_genus", "predicted_genus", "genus_correct"}.issubset(test_predictions.columns))
             self.assertTrue((out / "classifiers/per_genus_report.csv").is_file())
             self.assertTrue((out / "classifiers/genus_confusion_matrix.csv").is_file())
-            self.assertEqual(len(list((out / "classifiers").glob("*.joblib"))), 7)
+            self.assertEqual(len(list((out / "classifiers").glob("*.joblib"))), 10)
             best = joblib.load(out / "classifiers/best.joblib")
             cols, scaler = best.named_steps["features"].blocks_[0]
             np.testing.assert_allclose(scaler.mean_, vectors.loc[vectors.split == "train", cols].mean().to_numpy())
@@ -277,6 +279,170 @@ class PipelineTests(unittest.TestCase):
             altered["filter"]["min_area_fraction"] = .1
             with self.assertRaises(ValueError):
                 dataset_metadata(altered)
+
+
+class GenusDistanceTests(unittest.TestCase):
+    def frame(self):
+        rng = np.random.default_rng(4)
+        rows = []
+        for i, (name, center) in enumerate([
+            ("Quercus robur", [3., .2, .5]), ("Quercus ilex", [.2, 3., .5]),
+            ("Pinus pinea", [-3., -.2, -.5]), ("Pinus sylvestris", [-.2, -3., -.5]),
+        ], start=1):
+            for j in range(5):
+                vector = np.asarray(center) + rng.normal(0, .02, 3)
+                rows.append({"species_id": f"{i:04d}", "species_name": name,
+                             "image_id": str(len(rows)), "file_name": f"{i}_{j}.jpg",
+                             "split": "train" if j < 3 else "val" if j == 3 else "test",
+                             **{f"dino_{k}": value for k, value in enumerate(vector)}})
+        return pd.DataFrame(rows)
+
+    def test_metrics_and_scaler_fit_only_on_train(self):
+        frame = self.frame()
+        train = frame[frame.split == "train"]
+        test = frame[frame.split == "test"]
+        for metric in ("cosine", "euclidean", "mahalanobis"):
+            model = GenusDistance(metric).fit(train)
+            columns, scaler = model.features_.blocks_[0]
+            np.testing.assert_allclose(scaler.mean_, train[columns].mean())
+            original = scaler.mean_.copy()
+            detail = model.predict_details(test)
+            self.assertEqual(detail.predicted_genus_distance.tolist(), ["Quercus", "Quercus", "Pinus", "Pinus"])
+            self.assertTrue((detail.genus_distance_margin >= 0).all())
+            shifted = test.copy()
+            shifted[columns] += 1000
+            model.predict(shifted)
+            np.testing.assert_array_equal(scaler.mean_, original)
+            with self.assertRaisesRegex(ValueError, "training rows"):
+                GenusDistance(metric).fit(frame)
+
+    def test_centroids_and_mahalanobis_formula(self):
+        frame = self.frame()
+        train = frame[frame.split == "train"]
+        query = frame[frame.split == "val"]
+        model = GenusDistance("mahalanobis").fit(train)
+        reference = model.features_.transform(train)
+        labels = train.species_id.to_numpy()
+        for i, species in enumerate(model.classes_):
+            np.testing.assert_allclose(model.means_[i], reference[labels == species].mean(axis=0))
+        vectors = model.features_.transform(query)
+        difference = vectors[:, None, :] - model.means_[None, :, :]
+        precision = model.whiten_ @ model.whiten_.T
+        squared = np.einsum("nsi,ij,nsj->ns", difference, precision, difference)
+        np.testing.assert_allclose(model.predict_details(query).genus_distance_value,
+                                   np.sqrt(squared.min(axis=1)), rtol=1e-6, atol=1e-6)
+
+    def test_euclidean_formula_without_covariance_whitening(self):
+        frame = self.frame()
+        train = frame[frame.split == "train"]
+        query = frame[frame.split == "val"]
+        model = GenusDistance("euclidean").fit(train)
+        vectors = model.features_.transform(query)
+        distances = np.linalg.norm(vectors[:, None, :] - model.means_[None, :, :], axis=2)
+        detail = model.predict_details(query)
+        np.testing.assert_allclose(detail.genus_distance_value, distances.min(axis=1), atol=1e-7)
+        self.assertFalse(hasattr(model, "whiten_"))
+        self.assertEqual(set(detail.genus_distance_metric), {"euclidean"})
+
+    def test_margin_uses_distinct_genera_and_single_genus_is_null(self):
+        frame = self.frame()
+        train = frame[frame.split == "train"]
+        model = GenusDistance().fit(train)
+        query = frame.iloc[[3]]
+        from sklearn.metrics.pairwise import cosine_distances
+        distances = cosine_distances(model.features_.transform(query), model.means_)[0]
+        genus_distances = sorted(distances[model.species_genera_ == g].min() for g in model.genera_)
+        self.assertAlmostEqual(model.predict_details(query).genus_distance_margin.iloc[0],
+                               genus_distances[1] - genus_distances[0])
+        one = train.copy()
+        one["species_name"] = one.species_name.str.replace("Pinus", "Quercus")
+        result = GenusDistance().fit(one).predict_details(query)
+        self.assertIsNone(result.genus_distance_margin.iloc[0])
+
+    def test_train_exports_and_model_provenance(self):
+        frame = self.frame()
+        with test_directory() as directory:
+            cfg = {"run_dir": str(directory), "genus_distance": {"enabled": True, "metric": "cosine"}}
+            schema = {"vectors_sha256": "original-vectors"}
+            with patch("maderas.classify.load_vectors", return_value=(frame, schema)):
+                scores = train_genus(cfg)
+                self.assertEqual(scores["val"]["accuracy"], 1.)
+                self.assertEqual(scores["test"]["accuracy"], 1.)
+                with self.assertRaises(FileExistsError):
+                    train_genus(cfg)
+            model = load_genus_model(cfg, schema)
+            self.assertEqual(model.metric, "cosine")
+            metadata = read_json(directory / "genus_distance/cosine/metadata.json")
+            self.assertEqual(metadata["n_train_images"], 12)
+            self.assertEqual(metadata["fit_split"], "train")
+            self.assertTrue((directory / "genus_distance/cosine/per_genus_report.csv").is_file())
+            with self.assertRaisesRegex(ValueError, "different vectors"):
+                load_genus_model(cfg, {"vectors_sha256": "changed"})
+            cfg["genus_distance"]["metric"] = "mahalanobis"
+            with patch("maderas.classify.load_vectors", return_value=(frame, schema)):
+                train_genus(cfg)
+            self.assertTrue((directory / "genus_distance/cosine/model.joblib").is_file())
+            self.assertEqual(load_genus_model(cfg, schema).metric, "mahalanobis")
+            cfg["genus_distance"]["metric"] = "euclidean"
+            with patch("maderas.classify.load_vectors", return_value=(frame, schema)):
+                train_genus(cfg)
+            self.assertEqual(load_genus_model(cfg, schema).metric, "euclidean")
+            metadata = read_json(directory / "genus_distance/euclidean/metadata.json")
+            self.assertIsNone(metadata["covariance_estimator"])
+            cfg["genus_distance"]["enabled"] = False
+            self.assertIsNone(load_genus_model(cfg, schema))
+
+    def test_invalid_metric_names_and_degenerate_covariance(self):
+        frame = self.frame()
+        train = frame[frame.split == "train"].copy()
+        with self.assertRaisesRegex(ValueError, "metric"):
+            GenusDistance("manhattan").fit(train)
+        invalid = train.copy()
+        invalid["species_name"] = invalid.species_id
+        with self.assertRaisesRegex(ValueError, "scientific"):
+            GenusDistance().fit(invalid)
+        for species, rows in train.groupby("species_id"):
+            train.loc[rows.index, ["dino_0", "dino_1", "dino_2"]] = rows.iloc[0][["dino_0", "dino_1", "dino_2"]].to_numpy()
+        detail = GenusDistance("mahalanobis").fit(train).predict_details(train)
+        self.assertTrue(np.isfinite(detail.genus_distance_value).all())
+
+    def test_config_rejects_invalid_genus_settings(self):
+        with test_directory() as directory:
+            cfg = fixture(directory)
+            path = directory / "config.yaml"
+            cfg["genus_distance"] = {"enabled": True, "metric": "euclidean"}
+            path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+            self.assertEqual(load_config(path)["genus_distance"]["metric"], "euclidean")
+            for settings in ({"enabled": True, "metric": "manhattan"},
+                             {"enabled": "false", "metric": "cosine"}, "cosine"):
+                cfg["genus_distance"] = settings
+                path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "genus_distance"):
+                    load_config(path)
+
+    def test_predict_json_keeps_species_and_adds_genus(self):
+        from maderas.features import anatomy_columns
+        from maderas.predict import Predictor
+        frame = self.frame()
+        genus = GenusDistance().fit(frame[frame.split == "train"])
+        query = frame[frame.split == "val"].iloc[[0]]
+        predictor = Predictor.__new__(Predictor)
+        predictor.genus_model = genus
+        predictor.selection = {"candidate": "dino_rf"}
+        predictor.species_map = {"0001": "Quercus robur", "0003": "Pinus pinea"}
+        predictor.schema = {"columns": anatomy_columns(1) + [f"dino_{k:03d}" for k in range(3)]}
+        # Align the synthetic training feature names with the real extractor schema.
+        train = frame[frame.split == "train"].rename(columns={f"dino_{k}": f"dino_{k:03d}" for k in range(3)})
+        predictor.genus_model = GenusDistance().fit(train)
+        predictor.extractor = SimpleNamespace(class_names=["trait"], batch=lambda paths: (
+            np.zeros((1, 8)), query[["dino_0", "dino_1", "dino_2"]].to_numpy()))
+        predictor.pipeline = SimpleNamespace(
+            classes_=np.asarray(["0001", "0003"]), predict=lambda rows: np.asarray(["0003"]),
+            predict_proba=lambda rows: np.asarray([[.1, .9]]))
+        result = predictor.predict(Path("image.jpg"))
+        self.assertEqual(result["predicted_species"], "0003")
+        self.assertEqual(result["predicted_genus_distance"], "Quercus")
+        json.dumps(result, allow_nan=False)
 
 
 if __name__ == "__main__":

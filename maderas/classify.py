@@ -8,15 +8,17 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.covariance import LedoitWolf
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (accuracy_score, balanced_accuracy_score, classification_report,
                              confusion_matrix, f1_score, precision_score, recall_score)
 from sklearn.pipeline import Pipeline
+from sklearn.metrics.pairwise import cosine_distances, euclidean_distances
 from sklearn.preprocessing import StandardScaler, normalize
 from sklearn.svm import SVC
 from sklearn.neighbors import KNeighborsClassifier
 
-from .common import fresh_directory, run_path, write_json
+from .common import file_hash, fresh_directory, read_json, run_path, write_json
 from .features import load_vectors
 
 
@@ -59,6 +61,159 @@ class BlockFeatures(TransformerMixin, BaseEstimator):
     def transform(self, X):
         parts = [normalize(scaler.transform(X[columns]), norm="l2") for columns, scaler in self.blocks_]
         return np.concatenate(parts, axis=1) / np.sqrt(len(parts)) # If only YOLO or DINOv2, sqrt equals 1.
+
+
+class GenusDistance(BaseEstimator):
+    """DINO species centroids with nearest-centroid genus inference, fitted on train only."""
+
+    def __init__(self, metric="cosine"):
+        self.metric = metric
+
+    def fit(self, X, y=None):
+        if self.metric not in ("cosine", "euclidean", "mahalanobis"):
+            raise ValueError("genus_distance.metric must be cosine, euclidean or mahalanobis.")
+        if X.empty or ("split" in X and not X.split.eq("train").all()):
+            raise ValueError("Genus centroids must be fitted on nonempty training rows only.")
+        names = species_name_mapping(X)
+        labels = X.species_id.astype(str).to_numpy()
+        self.classes_ = np.asarray(sorted(set(labels)))
+        self.species_genera_ = np.asarray([scientific_genus(names[c]) for c in self.classes_])
+        if any(not g or g.isdigit() for g in self.species_genera_):
+            raise ValueError("Genus inference requires scientific species names, not just species IDs.")
+        self.genera_ = np.asarray(sorted(set(self.species_genera_)))
+        self.features_ = BlockFeatures("dino").fit(X)
+        reference = self.features_.transform(X)
+        self.means_ = np.stack([reference[labels == c].mean(axis=0) for c in self.classes_])
+        if self.metric == "cosine":
+            if np.any(np.linalg.norm(self.means_, axis=1) <= np.finfo(float).eps):
+                raise ValueError("Cosine distance is undefined for a zero species centroid.")
+        elif self.metric == "mahalanobis":
+            residuals = reference - self.means_[np.searchsorted(self.classes_, labels)]
+            covariance = LedoitWolf().fit(residuals).covariance_
+            # A small diagonal floor also handles identical vectors within every species.
+            floor = max(float(np.trace(covariance) / covariance.shape[0]), 1e-12) * 1e-6
+            covariance = covariance + np.eye(covariance.shape[0]) * floor
+            self.whiten_ = np.linalg.cholesky(np.linalg.inv(covariance))
+            self.white_means_ = self.means_ @ self.whiten_
+        return self
+
+    def predict_details(self, X):
+        vectors = self.features_.transform(X)
+        if self.metric == "cosine":
+            if np.any(np.linalg.norm(vectors, axis=1) <= np.finfo(float).eps):
+                raise ValueError("Cosine distance is undefined for a zero image vector.")
+            distances = cosine_distances(vectors, self.means_)
+        elif self.metric == "euclidean":
+            distances = euclidean_distances(vectors, self.means_)
+        else:
+            distances = euclidean_distances(vectors @ self.whiten_, self.white_means_)
+        per_genus = np.stack([
+            distances[:, self.species_genera_ == genus].min(axis=1) for genus in self.genera_
+        ], axis=1)
+        order = np.argsort(per_genus, axis=1, kind="stable")
+        best = per_genus[np.arange(len(X)), order[:, 0]]
+        margin = (per_genus[np.arange(len(X)), order[:, 1]] - best
+                  if len(self.genera_) > 1 else [None] * len(X))
+        result = pd.DataFrame({
+            "predicted_genus_distance": self.genera_[order[:, 0]],
+            "genus_distance_metric": self.metric,
+            "genus_distance_value": best,
+            "genus_distance_margin": margin,
+            "nearest_species_centroid": self.classes_[distances.argmin(axis=1)],
+        }, index=X.index)
+        for rank in range(min(3, len(self.genera_))):
+            result[f"genus_distance_top_{rank + 1}"] = self.genera_[order[:, rank]]
+        return result
+
+    def predict(self, X):
+        return self.predict_details(X).predicted_genus_distance.to_numpy()
+
+
+def genus_distance_metrics(true_genera, detail, genera):
+    true = np.asarray([str(g).casefold() for g in true_genera])
+    predicted = detail.predicted_genus_distance.str.casefold().to_numpy()
+    labels = sorted(set(true) | set(predicted))
+    supported = np.isin(true, [str(g).casefold() for g in genera])
+    result = {
+        "n_images": len(true), "accuracy": float(accuracy_score(true, predicted)),
+        "f1_macro": float(f1_score(true, predicted, labels=labels, average="macro", zero_division=0)),
+        "supported_images": int(supported.sum()),
+        "supported_accuracy": float((true[supported] == predicted[supported]).mean()) if supported.any() else None,
+    }
+    for k in (1, 3):
+        columns = [f"genus_distance_top_{i}" for i in range(1, k + 1) if f"genus_distance_top_{i}" in detail]
+        ranking = detail[columns].apply(lambda column: column.str.casefold()).to_numpy()
+        result[f"top_{k}_accuracy"] = float((ranking == true[:, None]).any(axis=1).mean())
+    return result
+
+
+def train_genus(cfg):
+    """Fit the auxiliary genus model from saved vectors; never retrain neural networks."""
+    settings = cfg.get("genus_distance", {})
+    if not settings.get("enabled", False):
+        raise ValueError("Set genus_distance.enabled: true before running train-genus.")
+    frame, schema = load_vectors(cfg)
+    train = frame.loc[frame.split == "train"]
+    metric = settings.get("metric", "cosine")
+    target = run_path(cfg, "genus_distance", metric)
+    if target.exists():
+        raise FileExistsError(f"{target} already exists; use another metric or experiment.")
+    model = GenusDistance(metric).fit(train)
+    tables, scores = {}, {}
+    for split in ("train", "val", "test"):
+        rows = frame.loc[frame.split == split]
+        if rows.empty:
+            raise ValueError("All three splits are needed for genus evaluation.")
+        detail = model.predict_details(rows)
+        detail.insert(0, "true_genus", rows.species_name.map(scientific_genus))
+        detail["genus_distance_correct"] = detail.true_genus.str.casefold().eq(
+            detail.predicted_genus_distance.str.casefold())
+        scores[split] = genus_distance_metrics(detail.true_genus, detail, model.genera_)
+        tables[split] = pd.concat([rows[["image_id", "file_name", "species_id", "species_name"]], detail], axis=1)
+    out = fresh_directory(target)
+    joblib.dump(model, out / "model.joblib")
+    for split, table in tables.items():
+        table.to_csv(out / f"{split}_predictions.csv", index=False)
+    detail = tables["test"]
+    labels = sorted(set(detail.true_genus) | set(model.genera_))
+    report = classification_report(detail.true_genus, detail.predicted_genus_distance,
+                                   labels=labels, output_dict=True, zero_division=0)
+    pd.DataFrame(report).T.to_csv(out / "per_genus_report.csv")
+    matrix = confusion_matrix(detail.true_genus, detail.predicted_genus_distance, labels=labels)
+    pd.DataFrame(matrix, index=labels, columns=labels).to_csv(out / "confusion_matrix.csv")
+    write_json(out / "metrics.json", scores)
+    write_json(out / "metadata.json", {
+        "metric": metric, "representation": "dino", "centroid_level": "species", "fit_split": "train",
+        "n_train_images": len(train), "species": model.classes_.tolist(), "genera": model.genera_.tolist(),
+        "vectors_sha256": schema["vectors_sha256"], "model_sha256": file_hash(out / "model.joblib"),
+        "covariance_estimator": "LedoitWolf, shared within-species residuals" if metric == "mahalanobis" else None,
+        "margin_note": "Distance gap between the first two distinct genera; not a probability or unknown detector.",
+    })
+    write_json(out.parent / "config.json", {"enabled": True, "metric": metric})
+    print(f"GENUS ({metric}): val accuracy={scores['val']['accuracy']:.3f}, "
+          f"test accuracy={scores['test']['accuracy']:.3f} -> {out}")
+    return scores
+
+
+def load_genus_model(cfg, schema):
+    settings = cfg.get("genus_distance", {})
+    if not settings.get("enabled", False):
+        return None
+    metric = settings.get("metric", "cosine")
+    if metric not in ("cosine", "euclidean", "mahalanobis"):
+        raise ValueError("genus_distance.metric must be cosine, euclidean or mahalanobis.")
+    directory = run_path(cfg, "genus_distance", metric)
+    if not (directory / "metadata.json").is_file():
+        raise FileNotFoundError(f"Genus model missing in {directory}; run python -m maderas train-genus --config ...")
+    metadata = read_json(directory / "metadata.json")
+    if metadata["vectors_sha256"] != schema["vectors_sha256"]:
+        raise ValueError("Genus centroids were fitted using different vectors.")
+    if metadata["model_sha256"] != file_hash(directory / "model.joblib"):
+        raise ValueError("The saved genus model has changed.")
+    model = joblib.load(directory / "model.joblib")
+    if model.metric != metric:
+        raise ValueError("The saved genus model uses a different distance metric.")
+    return model
 
 
 def metrics(y_true, predictions, probabilities, classes, species_names=None):
@@ -243,4 +398,6 @@ def train_classifiers(cfg):
         f"genus accuracy={final['genus_accuracy']:.3f}, species F1 macro={final['f1_macro']:.3f}, "
         f"species recall macro={final['recall_macro']:.3f}"
     )
+    if cfg.get("genus_distance", {}).get("enabled", False):
+        train_genus(cfg)
     return final

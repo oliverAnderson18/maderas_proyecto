@@ -16,7 +16,7 @@ def main():
     4. Executes the corresponding stage
     """
     parser = argparse.ArgumentParser(description="Clean pipeline YOLO11 + DINOv2 -> RF/SVM")
-    parser.add_argument("command", choices=["doctor", "audit-data", "prepare", "train-yolo", "extract", "train-classifiers", "analyze", "predict"])
+    parser.add_argument("command", choices=["doctor", "audit-data", "prepare", "train-yolo", "extract", "train-classifiers", "train-genus", "analyze", "predict"])
     parser.add_argument("--config", default="config.yaml", help="All paths are resolved relative to this YAML file.")
     parser.add_argument("--resume", action="store_true", help="Resumes exclusively train-yolo")
     parser.add_argument("--image", type=Path, help="New image for prediction")
@@ -53,6 +53,9 @@ def main():
     elif args.command == "train-classifiers":
         from .classify import train_classifiers
         train_classifiers(cfg)
+    elif args.command == "train-genus":
+        from .classify import train_genus
+        train_genus(cfg)
     elif args.command == "analyze":
         from .analyze import analyze
         analyze(cfg)

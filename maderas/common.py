@@ -67,6 +67,15 @@ def load_config(path):
         raise ValueError("dino.image_size must be a multiple of 14.")
     if cfg["analysis"]["split"] not in ("train", "val", "test"):
         raise ValueError("analysis.split must be train, val or test.")
+    genus = cfg.setdefault("genus_distance", {})
+    if not isinstance(genus, dict):
+        raise ValueError("genus_distance must be a configuration mapping.")
+    genus.setdefault("enabled", False)
+    genus.setdefault("metric", "cosine")
+    if not isinstance(genus["enabled"], bool):
+        raise ValueError("genus_distance.enabled must be true or false.")
+    if genus["metric"] not in ("cosine", "euclidean", "mahalanobis"):
+        raise ValueError("genus_distance.metric must be cosine, euclidean or mahalanobis.")
     return cfg
 
 

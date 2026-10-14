@@ -52,5 +52,9 @@ classifier:
   knn_algorithm: brute
   n_jobs: -1
 
+genus_distance:
+  enabled: true
+  metric: cosine  # cosine, euclidean or mahalanobis; DINO species centroids, fitted only on train
+
 analysis:
   split: test

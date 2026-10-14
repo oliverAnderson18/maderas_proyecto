@@ -7,12 +7,14 @@ import pandas as pd
 from .common import read_json, run_path, file_hash
 from .features import Extractor, anatomy_columns, model_hash
 from .segment import trained_weights
+from .classify import load_genus_model
 
 
 class Predictor:
     def __init__(self, cfg):
         self.cfg = cfg
         self.schema = read_json(run_path(cfg, "features", "schema.json"))
+        self.genus_model = load_genus_model(cfg, self.schema)
         self.selection = read_json(run_path(cfg, "classifiers", "selection.json"))
         if self.schema["vectors_sha256"] != self.selection["vectors_sha256"]:
             raise ValueError("The classifier was trained with other vectors.")
@@ -35,8 +37,11 @@ class Predictor:
         frame = pd.DataFrame(np.concatenate([a, b], axis=1), columns=columns)
         probabilities = self.pipeline.predict_proba(frame)[0]
         ranking = np.argsort(-probabilities, kind="stable")[:top_k]
-        return {"image": str(image_path), "model": self.selection["candidate"],
+        result = {"image": str(image_path), "model": self.selection["candidate"],
                 "predicted_species": str(self.pipeline.predict(frame)[0]),
                 "top_k": [{"species_id": str(self.pipeline.classes_[i]),
                            "species_name": self.species_map.get(str(self.pipeline.classes_[i]), str(self.pipeline.classes_[i])),
                            "probability": float(probabilities[i])} for i in ranking]}
+        if self.genus_model is not None:
+            result.update(self.genus_model.predict_details(frame).iloc[0].to_dict())
+        return result

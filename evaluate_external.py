@@ -196,6 +196,9 @@ def load_experiment_config(experiment_dir):
     config["run_dir"] = str(experiment_dir.resolve())
     for key in ("filter", "yolo", "dino"):
         config[key] = schema["extraction_config"][key]
+    genus_config = experiment_dir / "genus_distance" / "config.json"
+    if genus_config.is_file():
+        config["genus_distance"] = json.loads(genus_config.read_text(encoding="utf-8-sig"))
     return config, schema
 
 
@@ -335,7 +338,7 @@ def build_summary(experiment, excel_path, sheet, truth, predictions, ignored, de
     unsupported = unsupported.drop_duplicates().to_dict(orient="records")
     missing = sorted(set(truth.number) - set(predictions))
     unmatched = sorted(set(predictions) - set(truth.number))
-    return {
+    summary = {
         "experiment": experiment,
         "ground_truth_excel": str(excel_path),
         "sheet": sheet,
@@ -363,6 +366,22 @@ def build_summary(experiment, excel_path, sheet, truth, predictions, ignored, de
         "ignored_json_files": ignored,
         "note": "A missing true rank means that the true species was not present in the saved top-k list."
     }
+    if "predicted_genus_distance" in detail:
+        from maderas.classify import genus_distance_metrics
+        labelled = detail[detail.true_genus.ne("")]
+        if not labelled.empty:
+            scores = genus_distance_metrics(
+                labelled.true_genus, labelled, labelled.loc[labelled.genus_distance_supported, "true_genus"])
+            summary.update({
+                "genus_distance_metric": str(detail.genus_distance_metric.iloc[0]),
+                "genus_distance_accuracy": scores["accuracy"],
+                "genus_distance_f1_macro": scores["f1_macro"],
+                "genus_distance_top_3_accuracy": scores["top_3_accuracy"],
+                "genus_distance_labelled_images": len(labelled),
+                "genus_distance_supported_images": scores["supported_images"],
+                "genus_distance_supported_accuracy": scores["supported_accuracy"],
+            })
+    return summary
 
 
 def main():
@@ -374,6 +393,7 @@ def main():
     parser.add_argument("--images-dir", type=Path, default=ROOT / "test_images",
                         help="Directory containing images named 1.jpg, 2.jpg, and so on")
     parser.add_argument("--batch", type=int, default=4, help="Batch size for YOLO and DINOv2 extraction")
+    parser.add_argument("--config", type=Path, help="Optional YAML to override genus_distance settings for this experiment")
     args = parser.parse_args()
     if args.top_k < 1:
         parser.error("--top-k must be at least 1")
@@ -392,8 +412,20 @@ def main():
     numbers = truth.number.tolist()
     paths = find_numbered_images(args.images_dir.resolve(), numbers)
     config, schema = load_experiment_config(experiment_dir)
+    if args.config:
+        from maderas.common import load_config
+        current = load_config(args.config)
+        if Path(current["run_dir"]).resolve() != experiment_dir.resolve():
+            parser.error("--config must point to the same experiment as the positional argument")
+        config["genus_distance"] = current["genus_distance"]
+    from maderas.classify import load_genus_model
+    genus_model = load_genus_model(config, schema)
     species_names = load_species_names(config)
     vectors = extract_external_vectors(config, schema, paths, args.batch)
+    genus_detail = None
+    if genus_model is not None:
+        genus_detail = genus_model.predict_details(vectors).reset_index(drop=True)
+        genus_detail.insert(0, "number", numbers)
 
     output_dir = experiment_dir / "external_evaluation"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -410,6 +442,12 @@ def main():
             model, candidate, numbers, paths, vectors, args.top_k, species_names
         )
         detail = evaluate(truth, predictions, trained_classes, args.top_k)
+        if genus_detail is not None:
+            detail = detail.merge(genus_detail, on="number", validate="one_to_one")
+            detail["genus_distance_correct"] = detail.true_genus.str.casefold().eq(
+                detail.predicted_genus_distance.str.casefold()) & detail.true_genus.ne("")
+            detail["genus_distance_supported"] = detail.true_genus.str.casefold().isin(
+                [g.casefold() for g in genus_model.genera_])
         summary = build_summary(
             args.experiment, excel_path, args.sheet, truth, predictions, [], detail, args.top_k
         )
@@ -429,6 +467,10 @@ def main():
             "mean_top1_probability": summary["mean_top1_probability"],
             "unsupported_species": len(summary["unsupported_species"]),
         })
+        if "genus_distance_accuracy" in summary:
+            comparison[-1].update({key: summary[key] for key in (
+                "genus_distance_metric", "genus_distance_accuracy", "genus_distance_f1_macro",
+                "genus_distance_top_3_accuracy", "genus_distance_supported_accuracy")})
         model_dir = output_dir / candidate
         model_dir.mkdir(parents=True, exist_ok=True)
         detail.to_csv(model_dir / "external_predictions.csv", index=False)

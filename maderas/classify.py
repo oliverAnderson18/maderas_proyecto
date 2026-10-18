@@ -19,7 +19,7 @@ from sklearn.svm import SVC
 from sklearn.neighbors import KNeighborsClassifier
 
 from .common import file_hash, fresh_directory, read_json, run_path, write_json
-from .features import load_vectors
+from .features import load_training_views, load_vectors
 
 
 def scientific_genus(species_name):
@@ -158,7 +158,8 @@ def train_genus(cfg):
     target = run_path(cfg, "genus_distance", metric)
     if target.exists():
         raise FileExistsError(f"{target} already exists; use another metric or experiment.")
-    model = GenusDistance(metric).fit(train)
+    fit_rows = load_training_views(cfg, frame, schema)
+    model = GenusDistance(metric).fit(fit_rows)
     tables, scores = {}, {}
     for split in ("train", "val", "test"):
         rows = frame.loc[frame.split == split]
@@ -185,6 +186,7 @@ def train_genus(cfg):
     write_json(out / "metadata.json", {
         "metric": metric, "representation": "dino", "centroid_level": "species", "fit_split": "train",
         "n_train_images": len(train), "species": model.classes_.tolist(), "genera": model.genera_.tolist(),
+        "n_fit_vectors": len(fit_rows), "augmented_sha256": schema.get("augmented_sha256"),
         "vectors_sha256": schema["vectors_sha256"], "model_sha256": file_hash(out / "model.joblib"),
         "covariance_estimator": "LedoitWolf, shared within-species residuals" if metric == "mahalanobis" else None,
         "margin_note": "Distance gap between the first two distinct genera; not a probability or unknown detector.",
@@ -208,6 +210,8 @@ def load_genus_model(cfg, schema):
     metadata = read_json(directory / "metadata.json")
     if metadata["vectors_sha256"] != schema["vectors_sha256"]:
         raise ValueError("Genus centroids were fitted using different vectors.")
+    if metadata.get("augmented_sha256") != schema.get("augmented_sha256"):
+        raise ValueError("Genus centroids were fitted using different augmented training views.")
     if metadata["model_sha256"] != file_hash(directory / "model.joblib"):
         raise ValueError("The saved genus model has changed.")
     model = joblib.load(directory / "model.joblib")
@@ -268,6 +272,7 @@ def train_classifiers(cfg):
     if not all(mask.any() for mask in masks.values()):
         raise ValueError("TAll three splits are needed to train/validate")
     train = frame.loc[masks["train"]]
+    augmented_train = load_training_views(cfg, frame, schema)
     val = frame.loc[masks["val"]]
     test = frame.loc[masks["test"]]
     species_names = species_name_mapping(frame)
@@ -279,7 +284,8 @@ def train_classifiers(cfg):
     out = fresh_directory(run_path(cfg, "classifiers"))
     settings = cfg["classifier"]
     results, models = [], {}
-    for representation in ("yolo", "dino", "fusion"):
+    dino_only = cfg["data"].get("mode") == "dino"
+    for representation in (("dino",) if dino_only else ("yolo", "dino", "fusion")):
         candidates = {
             "rf": RandomForestClassifier(
                 n_estimators=settings["rf_trees"],
@@ -309,7 +315,8 @@ def train_classifiers(cfg):
         for family, estimator in candidates.items():
             name = f"{representation}_{family}"
             pipeline = Pipeline([("features", BlockFeatures(representation)), ("model", estimator)])
-            pipeline.fit(train, train.species_id)
+            fit_rows = augmented_train
+            pipeline.fit(fit_rows, fit_rows.species_id)
             train_prediction = pipeline.predict(train)
             train_probabilities = pipeline.predict_proba(train)
             train_score = metrics(
@@ -326,6 +333,7 @@ def train_classifiers(cfg):
             }
             results.append({
                 "candidate": name, "representation": representation, "family": family,
+                "fit_vectors": len(fit_rows), "original_train_images": len(train),
                 **train_diagnostics, **score,
             })
             models[name] = pipeline
@@ -351,6 +359,7 @@ def train_classifiers(cfg):
     final = metrics(test.species_id, prediction, probabilities, best.classes_, species_names)
     final.update({"selected_candidate": chosen, "selection_metric": "validation.f1_macro",
                   "fit_split": "train", "evaluation_split": "test", "vectors_sha256": schema["vectors_sha256"],
+                  "augmented_sha256": schema.get("augmented_sha256"),
                   "limitation": "No specimen IDs; independence between photos of the same piece is not guaranteed.",
                   "probability_note": "SVM probabilities are calibrated internally using only train; predict may differ from top-1 by probability."})
     write_json(out / "test_metrics.json", final)
@@ -392,6 +401,7 @@ def train_classifiers(cfg):
     predictions.to_csv(out / "test_predictions.csv", index=False)
     write_json(out / "selection.json", {"candidate": chosen, "representation": eligible.iloc[0].representation,
                "vectors_sha256": schema["vectors_sha256"], "classes": best.classes_.tolist(),
+               "augmented_sha256": schema.get("augmented_sha256"),
                "classifier_config": settings, "seed": cfg["seed"]})
     print(
         f"TEST ({chosen}): species accuracy={final['accuracy']:.3f}, "

@@ -30,6 +30,80 @@ def file_hash(path):
     return digest.hexdigest()
 
 
+def dino_signature(settings):
+    """Compare descriptor settings while allowing runtime-only batch changes and legacy tiles=1."""
+    result = {key: value for key, value in settings.items() if key not in ("batch", "tile_batch")}
+    result.setdefault("tiles", 1)
+    return result
+
+
+def augment_settings(cfg):
+    """Only training views are augmented; missing settings preserve old experiments."""
+    settings = {"views_per_image": 0, "rotation_angles": [0, 90, 180, 270],
+                "flip_types": ["horizontal", "vertical", "both", "none"],
+                "scale": [0.7, 1.0], "color": 0.5, "clahe_probability": 0.5,
+                "clahe_clip_limit": 2.0, "clahe_tile_grid": 8, **cfg.get("augment", {})}
+    if type(settings["views_per_image"]) is not int or settings["views_per_image"] < 0:
+        raise ValueError("augment.views_per_image must be a nonnegative integer.")
+    angles = settings["rotation_angles"]
+    if not isinstance(angles, list) or not angles or any(type(a) is not int or a not in (0, 90, 180, 270) for a in angles):
+        raise ValueError("augment.rotation_angles must contain quarter-turn angles.")
+    flips = settings["flip_types"]
+    if not isinstance(flips, list) or not flips or any(f not in ("horizontal", "vertical", "both", "none") for f in flips):
+        raise ValueError("augment.flip_types contains an unsupported reflection.")
+    scale = settings["scale"]
+    if not isinstance(scale, list) or len(scale) != 2 or any(type(x) not in (int, float) or not np.isfinite(x) for x in scale) or not 0 < scale[0] <= scale[1] <= 1:
+        raise ValueError("augment.scale must contain two side fractions: 0 < min <= max <= 1.")
+    for key in ("color", "clahe_probability"):
+        if type(settings[key]) not in (int, float) or not np.isfinite(settings[key]) or not 0 <= settings[key] <= 1:
+            raise ValueError(f"augment.{key} must be in [0, 1].")
+    if type(settings["clahe_tile_grid"]) is not int or settings["clahe_tile_grid"] < 1:
+        raise ValueError("augment.clahe_tile_grid must be a positive integer.")
+    clip = settings["clahe_clip_limit"]
+    if type(clip) not in (int, float) or not np.isfinite(clip) or clip <= 0:
+        raise ValueError("augment.clahe_clip_limit must be finite and positive.")
+    return settings
+
+
+def external_preprocess_settings(cfg):
+    settings = {"crop_wood": True, "mask_side": 400, "relative_level": 0.5,
+                "min_level": 30, "erosion": 0.01, "review_fraction": 0.6,
+                **cfg.get("external_preprocess", {})}
+    if type(settings["crop_wood"]) is not bool:
+        raise ValueError("external_preprocess.crop_wood must be boolean.")
+    if type(settings["mask_side"]) is not int or settings["mask_side"] < 16:
+        raise ValueError("external_preprocess.mask_side must be an integer >= 16.")
+    for key, lower, upper in (("relative_level", 0, 1), ("min_level", 0, 255),
+                              ("erosion", 0, 0.1), ("review_fraction", 0, 1)):
+        value = settings[key]
+        if type(value) not in (int, float) or not np.isfinite(value) or not lower <= value <= upper:
+            raise ValueError(f"external_preprocess.{key} must be in [{lower}, {upper}].")
+    return settings
+
+
+def magnification_settings(cfg):
+    """External field-of-view correction; defaults preserve the training descriptor."""
+    values = cfg.get("magnification", {})
+    if not isinstance(values, dict):
+        raise ValueError("magnification must be a configuration mapping.")
+    settings = {"enabled": False, "mode": "manual", "zoom": 1.0, "sample_size": 30,
+                "grids": [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16], "min_gain": 0.05, **values}
+    if not isinstance(settings["enabled"], bool) or settings["mode"] not in ("manual", "auto"):
+        raise ValueError("magnification.enabled must be boolean; mode must be manual or auto.")
+    zoom = settings["zoom"]
+    if isinstance(zoom, bool) or not isinstance(zoom, (int, float)) or not np.isfinite(zoom) or zoom <= 0:
+        raise ValueError("magnification.zoom must be a finite positive field-of-view ratio.")
+    if type(settings["sample_size"]) is not int or settings["sample_size"] < 1:
+        raise ValueError("magnification.sample_size must be a positive integer.")
+    grids = settings["grids"]
+    if not isinstance(grids, list) or not grids or any(type(g) is not int or g < 1 for g in grids):
+        raise ValueError("magnification.grids must be a nonempty list of positive integers.")
+    gain = settings["min_gain"]
+    if isinstance(gain, bool) or not isinstance(gain, (int, float)) or not np.isfinite(gain) or not 0 <= gain < 1:
+        raise ValueError("magnification.min_gain must be in [0, 1).")
+    return settings
+
+
 def load_config(path):
     """
     Makes sure the user is using the correct/valid params in the config. file.
@@ -39,6 +113,11 @@ def load_config(path):
     for section in ("data", "filter", "split", "yolo", "dino", "classifier", "analysis"):
         if section not in cfg:
             raise ValueError(f"The section: {section} is not available in {path}")
+    mode = cfg["data"].get("mode", "coco")
+    if mode not in ("coco", "dino"):
+        raise ValueError("data.mode must be coco or dino.")
+    if mode == "dino" and cfg["classifier"].get("select_representation") != "dino":
+        raise ValueError("DINO-only data requires classifier.select_representation: dino.")
     cfg["_config_path"] = str(path)
     for block, key in (
         (cfg, "run_dir"),
@@ -65,6 +144,13 @@ def load_config(path):
         raise ValueError("missing_images: use skip or error.")
     if cfg["dino"]["image_size"] % 14:
         raise ValueError("dino.image_size must be a multiple of 14.")
+    for key in ("tiles", "tile_batch"):
+        value = cfg["dino"].get(key, 1 if key == "tiles" else cfg["dino"]["batch"])
+        if type(value) is not int or value < 1:
+            raise ValueError(f"dino.{key} must be a positive integer.")
+    magnification_settings(cfg)
+    augment_settings(cfg)
+    external_preprocess_settings(cfg)
     if cfg["analysis"]["split"] not in ("train", "val", "test"):
         raise ValueError("analysis.split must be train, val or test.")
     genus = cfg.setdefault("genus_distance", {})
@@ -124,6 +210,11 @@ def validate_prepared_files(cfg):
     Compares hashes to verify nothing has changed whilst executing.
     """
     frame = manifest(cfg)
+    if cfg["data"].get("mode", "coco") == "dino":
+        for row in frame.itertuples():
+            if file_hash(row.image_path) != row.sha256:
+                raise ValueError(f"The prepared image has changed: {row.file_name}")
+        return frame
     for row in frame.itertuples():
         if file_hash(row.image_path) != row.sha256 or file_hash(row.label_path) != row.label_sha256:
             raise ValueError(f"The prepared images or labels have changed.: {row.file_name}")

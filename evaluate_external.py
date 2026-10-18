@@ -154,6 +154,35 @@ def load_truth(excel_path, sheet):
     return frame[["number", "true_species_id", "true_species_name"]].sort_values("number")
 
 
+def load_external_manifest(path):
+    """Load prepared external photos; verify image contents before inference."""
+    from maderas.common import file_hash
+    path = Path(path).resolve()
+    frame = pd.read_csv(path, dtype={"true_species_id": str})
+    required = {"number", "true_species_id", "true_species_name", "image_path", "output_sha256"}
+    if not required.issubset(frame.columns) or frame.empty:
+        raise ValueError("Invalid or empty external manifest.")
+    summary_path = path.parent / "summary.json"
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if summary.get("manifest_sha256") != file_hash(path):
+            raise ValueError("External manifest changed after preparation.")
+    frame["number"] = frame.number.map(normalize_number)
+    if frame.number.duplicated().any() or frame.true_species_name.isna().any():
+        raise ValueError("Duplicate numbers or missing scientific names in external manifest.")
+    frame["true_species_id"] = frame.true_species_id.map(normalize_species_id)
+    frame = frame.sort_values("number")
+    paths = []
+    for row in frame.itertuples(index=False):
+        image = Path(row.image_path)
+        if not image.is_absolute():
+            image = path.parent / image
+        if file_hash(image) != row.output_sha256:
+            raise ValueError(f"External image changed: {image}")
+        paths.append(image)
+    return frame[["number", "true_species_id", "true_species_name"]], paths
+
+
 def prediction_number(path, payload):
     """Obtain the image number from the original image path or JSON file name."""
     candidates = [Path(str(payload.get("image", ""))).stem, path.stem]
@@ -196,6 +225,8 @@ def load_experiment_config(experiment_dir):
     config["run_dir"] = str(experiment_dir.resolve())
     for key in ("filter", "yolo", "dino"):
         config[key] = schema["extraction_config"][key]
+    if "augment" in schema:
+        config["augment"] = schema["augment"]
     genus_config = experiment_dir / "genus_distance" / "config.json"
     if genus_config.is_file():
         config["genus_distance"] = json.loads(genus_config.read_text(encoding="utf-8-sig"))
@@ -220,23 +251,34 @@ def find_numbered_images(images_dir, numbers):
     return [indexed[number] for number in numbers]
 
 
-def extract_external_vectors(config, schema, paths, batch_size):
+def extract_external_vectors(config, schema, paths, batch_size, tiles=None, include_yolo=True, extractor=None):
     """Extract YOLO and DINOv2 vectors once for all classifier candidates."""
     from maderas.features import Extractor, anatomy_columns
 
-    extractor = Extractor(config)
+    extractor = extractor or Extractor(config, load_yolo=include_yolo)
     yolo_parts, dino_parts = [], []
     for start in range(0, len(paths), batch_size):
-        yolo, dino = extractor.batch(paths[start:start + batch_size])
+        yolo, dino = extractor.batch(paths[start:start + batch_size], tiles=tiles, include_yolo=include_yolo)
         yolo_parts.append(yolo)
         dino_parts.append(dino)
         print(f"External vectors: {min(start + batch_size, len(paths))}/{len(paths)}", flush=True)
     yolo = np.concatenate(yolo_parts)
     dino = np.concatenate(dino_parts)
-    columns = anatomy_columns(len(extractor.class_names)) + [f"dino_{i:03d}" for i in range(dino.shape[1])]
+    dino_only = config.get("data", {}).get("mode") == "dino"
+    columns = ([] if dino_only else anatomy_columns(len(extractor.class_names))) + [f"dino_{i:03d}" for i in range(dino.shape[1])]
     if columns != schema["columns"]:
         raise ValueError("External vector columns do not match the experiment feature schema.")
-    return pd.DataFrame(np.concatenate([yolo, dino], axis=1), columns=columns)
+    return pd.DataFrame(dino if dino_only else np.concatenate([yolo, dino], axis=1), columns=columns)
+
+
+def saved_rankings(predictions):
+    """Persist the actual evaluated ranking so the viewer never needs to rerun zoom extraction."""
+    rows = []
+    for number, (_, payload) in predictions.items():
+        for rank, item in enumerate(payload["top_k"], start=1):
+            rows.append({"number": number, "image": payload["image"], "rank": rank,
+                         "predicted_species": payload["predicted_species"], **item})
+    return pd.DataFrame(rows)
 
 
 def model_predictions(model, candidate, numbers, paths, vectors, top_k, species_names):
@@ -388,51 +430,128 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("experiment", help="Experiment directory name inside artifacts/")
     parser.add_argument("--xlsx", type=Path, help="Optional labelled Excel path")
+    parser.add_argument("--manifest", type=Path, help="Verified manifest.csv created by prepare-external; replaces --xlsx")
+    parser.add_argument("--exclude-numbers", nargs="+", type=int, default=[],
+                        help="Explicit image numbers to omit from inference and metrics, e.g. 17 23; ground truth is unchanged")
     parser.add_argument("--sheet", default="ordenadas", help="Excel sheet containing the ground truth")
     parser.add_argument("--top-k", type=int, default=5, help="Number of candidates to evaluate")
     parser.add_argument("--images-dir", type=Path, default=ROOT / "test_images",
                         help="Directory containing images named 1.jpg, 2.jpg, and so on")
     parser.add_argument("--batch", type=int, default=4, help="Batch size for YOLO and DINOv2 extraction")
-    parser.add_argument("--config", type=Path, help="Optional YAML to override genus_distance settings for this experiment")
+    parser.add_argument("--device", help="Runtime device override: cpu, auto or a GPU index such as 0; saved experiment settings are unchanged")
+    parser.add_argument("--config", type=Path, help="Optional YAML for genus_distance, magnification and runtime tile_batch settings")
+    parser.add_argument("--zoom", help="External/training linear field-of-view ratio (e.g. 2), or auto; overrides magnification YAML")
+    parser.add_argument("--models", nargs="+", help="Saved candidates to evaluate, e.g. dino_rf dino_svm (DINO-only skips YOLO)")
+    parser.add_argument("--output-name", help="Result directory name: external_evaluation or external_evaluation_<name>")
     args = parser.parse_args()
     if args.top_k < 1:
         parser.error("--top-k must be at least 1")
     if args.batch < 1:
         parser.error("--batch must be at least 1")
+    if any(number < 0 for number in args.exclude_numbers):
+        parser.error("--exclude-numbers must contain nonnegative image numbers")
+    if args.device is not None and not re.fullmatch(r"cpu|auto|\d+", args.device):
+        parser.error("--device must be cpu, auto or a nonnegative GPU index")
+    if args.output_name and not re.fullmatch(r"external_evaluation(?:_[A-Za-z0-9][A-Za-z0-9_-]*)?", args.output_name):
+        parser.error("--output-name must be external_evaluation or external_evaluation_<name>")
 
     experiment_dir = ROOT / "artifacts" / args.experiment
     if not experiment_dir.is_dir():
         raise FileNotFoundError(f"Experiment does not exist: {experiment_dir}")
-    excel_path = find_excel(ROOT / "data" / "raw_selected", args.xlsx)
+    if args.manifest and args.xlsx:
+        parser.error("Use --manifest or --xlsx, not both.")
+    excel_path = args.manifest.resolve() if args.manifest else find_excel(ROOT / "data" / "raw_selected", args.xlsx)
     selection_path = experiment_dir / "classifiers" / "selection.json"
     if not selection_path.is_file():
         raise FileNotFoundError(f"Classifier selection does not exist: {selection_path}")
     selection = json.loads(selection_path.read_text(encoding="utf-8-sig"))
-    truth = load_truth(excel_path, args.sheet)
+    if args.manifest:
+        truth, paths = load_external_manifest(excel_path)
+    else:
+        truth = load_truth(excel_path, args.sheet)
+        paths = None
+    truth_rows_before_exclusion = len(truth)
+    requested_excluded_numbers = sorted(set(args.exclude_numbers))
+    keep = ~truth.number.isin(requested_excluded_numbers)
+    excluded_numbers = sorted(truth.loc[~keep, "number"].tolist())
+    truth = truth.loc[keep].copy()
+    if truth.empty:
+        parser.error("No labelled images remain after applying exclusions")
+    if excluded_numbers:
+        print(f"Explicitly excluded from inference and metrics: {excluded_numbers}")
+    if paths is not None:
+        paths = [path for path, include in zip(paths, keep) if include]
+    else:
+        paths = find_numbered_images(args.images_dir.resolve(), truth.number.tolist())
     numbers = truth.number.tolist()
-    paths = find_numbered_images(args.images_dir.resolve(), numbers)
     config, schema = load_experiment_config(experiment_dir)
     if args.config:
-        from maderas.common import load_config
+        from maderas.common import dino_signature, load_config
         current = load_config(args.config)
         if Path(current["run_dir"]).resolve() != experiment_dir.resolve():
             parser.error("--config must point to the same experiment as the positional argument")
+        if dino_signature(current["dino"]) != dino_signature(config["dino"]):
+            parser.error("DINO settings differ from saved vectors; use --zoom for external correction, or a new experiment for dino.tiles")
         config["genus_distance"] = current["genus_distance"]
+        config["magnification"] = current.get("magnification", {})
+        config["dino"] = {**config["dino"], "tile_batch": current["dino"].get("tile_batch", current["dino"]["batch"])}
+    if args.zoom is not None:
+        settings = {**config.get("magnification", {}), "enabled": True}
+        if args.zoom == "auto":
+            settings["mode"] = "auto"
+        else:
+            try:
+                settings.update(mode="manual", zoom=float(args.zoom))
+            except ValueError:
+                parser.error("--zoom must be a positive field-of-view ratio or auto")
+        config["magnification"] = settings
+    from maderas.common import magnification_settings
+    try:
+        settings = magnification_settings(config)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.device is not None:
+        config["yolo"] = {**config["yolo"], "device": args.device}
+        print(f"External extraction device: {args.device} (runtime override; experiment files unchanged)")
     from maderas.classify import load_genus_model
     genus_model = load_genus_model(config, schema)
+    model_paths = sorted((experiment_dir / "classifiers").glob("*_*.joblib"))
+    if args.models:
+        available = {path.stem: path for path in model_paths}
+        missing = sorted(set(args.models) - set(available))
+        if missing:
+            parser.error(f"Classifier candidates not found: {missing}")
+        model_paths = [available[name] for name in dict.fromkeys(args.models)]
+    if not model_paths:
+        raise FileNotFoundError(f"No classifier candidate files were found in {experiment_dir / 'classifiers'}")
+    include_yolo = any(not path.stem.startswith("dino_") for path in model_paths)
+    if config.get("data", {}).get("mode") == "dino" and include_yolo:
+        parser.error("DINO-only experiments can evaluate only dino_* classifiers")
+    from maderas.features import Extractor, resolve_magnification
+    extractor = Extractor(config, load_yolo=include_yolo) if settings["enabled"] else None
+    magnification, diagnostics = resolve_magnification(config, extractor, paths)
+    if settings["enabled"]:
+        print(f"DINO magnification: {magnification['training_grid']}x{magnification['training_grid']} "
+              f"-> {magnification['grid']}x{magnification['grid']} (effective ratio {magnification['effective_zoom']:.3f})")
+        if "warning" in magnification:
+            print(f"WARNING: {magnification['warning']}")
+        if include_yolo and magnification["grid"] != magnification["training_grid"]:
+            print("WARNING: Scale correction changes DINO only, not YOLO anatomy. Consider --models dino_rf dino_svm dino_knn.")
     species_names = load_species_names(config)
-    vectors = extract_external_vectors(config, schema, paths, args.batch)
+    vectors = extract_external_vectors(config, schema, paths, args.batch, tiles=magnification["grid"],
+                                       include_yolo=include_yolo, extractor=extractor)
     genus_detail = None
     if genus_model is not None:
         genus_detail = genus_model.predict_details(vectors).reset_index(drop=True)
         genus_detail.insert(0, "number", numbers)
 
-    output_dir = experiment_dir / "external_evaluation"
+    output_name = args.output_name or ("external_evaluation_zoom" if settings["enabled"] else "external_evaluation")
+    output_dir = experiment_dir / output_name
     output_dir.mkdir(parents=True, exist_ok=True)
-    model_paths = sorted((experiment_dir / "classifiers").glob("*_*.joblib"))
-    model_paths = [path for path in model_paths if path.name != "best.joblib"]
-    if not model_paths:
-        raise FileNotFoundError(f"No classifier candidate files were found in {experiment_dir / 'classifiers'}")
+    (output_dir / "magnification.json").write_text(
+        json.dumps(magnification, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    diagnostics.reindex(columns=["file", "grid", "zoom", "distance"]).to_csv(
+        output_dir / "magnification_search.csv", index=False)
 
     summaries, details, comparison = {}, [], []
     for model_path in model_paths:
@@ -451,6 +570,16 @@ def main():
         summary = build_summary(
             args.experiment, excel_path, args.sheet, truth, predictions, [], detail, args.top_k
         )
+        summary["requested_inference_device"] = config["yolo"]["device"]
+        summary["magnification"] = magnification
+        summary["yolo_extracted"] = include_yolo
+        summary["ground_truth_format"] = "prepared_manifest" if args.manifest else "xlsx"
+        summary["truth_rows_before_exclusion"] = truth_rows_before_exclusion
+        summary["requested_excluded_numbers"] = requested_excluded_numbers
+        summary["excluded_numbers"] = excluded_numbers
+        if args.manifest:
+            summary["ground_truth_manifest"] = str(excel_path)
+            summary["ground_truth_excel"] = None
         summaries[candidate] = summary
         detail.insert(0, "candidate", candidate)
         details.append(detail)
@@ -474,6 +603,7 @@ def main():
         model_dir = output_dir / candidate
         model_dir.mkdir(parents=True, exist_ok=True)
         detail.to_csv(model_dir / "external_predictions.csv", index=False)
+        saved_rankings(predictions).to_csv(model_dir / "rankings.csv", index=False)
         (model_dir / "summary.json").write_text(
             json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"
         )
@@ -485,6 +615,12 @@ def main():
     pd.concat(details, ignore_index=True).to_csv(output_dir / "external_predictions.csv", index=False)
     overview = {
         "experiment": args.experiment,
+        "truth_rows_before_exclusion": truth_rows_before_exclusion,
+        "requested_excluded_numbers": requested_excluded_numbers,
+        "excluded_numbers": excluded_numbers,
+        "requested_inference_device": config["yolo"]["device"],
+        "magnification": magnification,
+        "yolo_extracted": include_yolo,
         "selected_candidate": selection["candidate"],
         "evaluated_models": comparison_frame.candidate.tolist(),
         "best_external_direct_accuracy": comparison_frame.iloc[0].candidate,

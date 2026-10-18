@@ -16,7 +16,8 @@ def main():
     4. Executes the corresponding stage
     """
     parser = argparse.ArgumentParser(description="Clean pipeline YOLO11 + DINOv2 -> RF/SVM")
-    parser.add_argument("command", choices=["doctor", "audit-data", "prepare", "train-yolo", "extract", "train-classifiers", "train-genus", "analyze", "predict"])
+    parser.add_argument("command", choices=["doctor", "audit-data", "prepare", "prepare-external", "train-yolo", "extract", "train-classifiers", "train-genus", "analyze", "predict"])
+    parser.add_argument("--input", type=Path, help="Flat folder of species-coded external photos (prepare-external)")
     parser.add_argument("--config", default="config.yaml", help="All paths are resolved relative to this YAML file.")
     parser.add_argument("--resume", action="store_true", help="Resumes exclusively train-yolo")
     parser.add_argument("--image", type=Path, help="New image for prediction")
@@ -28,7 +29,9 @@ def main():
     if args.command == "doctor":
         import torch
         raw = Path(cfg["data"]["raw_dir"])
-        for path in (raw, raw / cfg["data"]["images_dir"], raw / cfg["data"]["coco_file"]):
+        required = (raw, cfg["data"]["species_map"]) if cfg["data"].get("mode") == "dino" else (
+            raw, raw / cfg["data"]["images_dir"], raw / cfg["data"]["coco_file"])
+        for path in map(Path, required):
             if not path.exists():
                 raise FileNotFoundError(f"{path} does not exist")
         print(json.dumps({"raw_dir": str(raw), "run_dir": cfg["run_dir"], "cuda": torch.cuda.is_available(),
@@ -44,7 +47,14 @@ def main():
         """
         from .prepare import prepare
         prepare(cfg, audit_only=args.command == "audit-data")
+    elif args.command == "prepare-external":
+        if not args.input or not args.output:
+            parser.error("prepare-external requires --input and --output")
+        from .prepare import prepare_external
+        prepare_external(cfg, args.input, args.output)
     elif args.command == "train-yolo":
+        if cfg["data"].get("mode") == "dino":
+            parser.error("train-yolo is unavailable for data.mode: dino; run extract directly after prepare")
         from .segment import train_yolo
         train_yolo(cfg, args.resume)
     elif args.command == "extract":

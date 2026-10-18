@@ -35,6 +35,7 @@ def command_line_defaults():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--experiment")
     parser.add_argument("--model")
+    parser.add_argument("--evaluation", default="external_evaluation")
     return parser.parse_known_args()[0]
 
 
@@ -45,26 +46,34 @@ def available_experiments():
     return sorted(
         path.name
         for path in ARTIFACTS.iterdir()
-        if (path / "external_evaluation" / "model_comparison.csv").is_file()
+        if path.is_dir() and available_evaluations(path.name)
     )
 
 
-def available_models(experiment):
+def available_evaluations(experiment):
+    return sorted(path.name for path in (ARTIFACTS / experiment).glob("external_evaluation*")
+                  if path.is_dir() and (path / "model_comparison.csv").is_file())
+
+
+def available_models(experiment, evaluation="external_evaluation"):
     """Find evaluated classifier candidates for one experiment."""
-    directory = ARTIFACTS / experiment / "external_evaluation"
+    directory = ARTIFACTS / experiment / evaluation
+    comparison = pd.read_csv(directory / "model_comparison.csv")
+    evaluated = set(comparison.candidate.astype(str))
     return sorted(
         path.name
         for path in directory.iterdir()
         if path.is_dir()
+        and path.name in evaluated
         and (path / "external_predictions.csv").is_file()
         and (path / "summary.json").is_file()
     )
 
 
 @st.cache_data(show_spinner=False)
-def load_evaluation(experiment, candidate):
+def load_evaluation(experiment, candidate, evaluation="external_evaluation", revision=None):
     """Load the per-image table and global metrics saved by evaluation."""
-    directory = ARTIFACTS / experiment / "external_evaluation" / candidate
+    directory = ARTIFACTS / experiment / evaluation / candidate
     detail = pd.read_csv(
         directory / "external_predictions.csv",
         dtype={
@@ -111,7 +120,7 @@ def load_runtime(experiment, candidate):
     classifier = joblib.load(experiment_dir / "classifiers" / f"{candidate}.joblib")
     if hasattr(classifier.steps[-1][1], "n_jobs"):
         classifier.steps[-1][1].n_jobs = 1
-    extractor = Extractor(config)
+    extractor = Extractor(config, load_yolo=config["data"].get("mode") != "dino" and not candidate.startswith("dino_"))
     return classifier, extractor, schema, config
 
 
@@ -130,17 +139,33 @@ def extract_vector(experiment, candidate, image_path):
     from maderas.features import anatomy_columns
 
     _, extractor, schema, _ = load_runtime(experiment, candidate)
-    anatomy, dino = extractor.batch([Path(image_path)])
-    columns = anatomy_columns(len(extractor.class_names)) + [
+    dino_only = extractor.cfg["data"].get("mode") == "dino"
+    include_yolo = not dino_only and not candidate.startswith("dino_")
+    anatomy, dino = extractor.batch([Path(image_path)], include_yolo=include_yolo)
+    columns = ([] if dino_only else anatomy_columns(len(extractor.class_names))) + [
         f"dino_{index:03d}" for index in range(dino.shape[1])
     ]
     if columns != schema["columns"]:
         raise ValueError("The current feature columns do not match the experiment schema.")
-    return pd.DataFrame(np.concatenate([anatomy, dino], axis=1), columns=columns)
+    return pd.DataFrame(dino if dino_only else np.concatenate([anatomy, dino], axis=1), columns=columns)
 
 
-def calculate_ranking(experiment, candidate, image_path, top_k=5):
+def calculate_ranking(experiment, candidate, image_path, top_k=5, evaluation="external_evaluation"):
     """Calculate the direct prediction and probability ranking for one image."""
+    directory = ARTIFACTS / experiment / evaluation / candidate
+    saved = directory / "rankings.csv"
+    if saved.is_file():
+        rows = pd.read_csv(saved, dtype={"species_id": str, "predicted_species": str})
+        rows = rows.loc[rows.image.eq(str(image_path))].sort_values("rank").head(top_k)
+        if rows.empty:
+            raise ValueError("The saved ranking does not contain this image; rerun the external evaluation.")
+        ranking = rows.rename(columns={"rank": "Rank", "species_id": "Species ID",
+                                       "species_name": "Species", "probability": "Confidence"})
+        ranking["Species ID"] = ranking["Species ID"].map(normalize_species_id)
+        return normalize_species_id(rows.predicted_species.iloc[0]), ranking[["Rank", "Species ID", "Species", "Confidence"]].reset_index(drop=True)
+    summary = json.loads((directory / "summary.json").read_text(encoding="utf-8-sig"))
+    if summary.get("magnification", {}).get("enabled"):
+        raise ValueError("Zoom results need saved rankings; rerun evaluate_external.py with the updated code.")
     classifier, _, _, config = load_runtime(experiment, candidate)
     vector = extract_vector(experiment, candidate, str(image_path))
     probabilities = classifier.predict_proba(vector)[0]
@@ -179,13 +204,23 @@ def main():
     experiment_index = experiments.index(defaults.experiment) if defaults.experiment in experiments else 0
     experiment = st.sidebar.selectbox("Experiment", experiments, index=experiment_index)
 
-    models = available_models(experiment)
+    evaluations = available_evaluations(experiment)
+    evaluation_index = evaluations.index(defaults.evaluation) if defaults.evaluation in evaluations else 0
+    evaluation = st.sidebar.selectbox("Evaluation", evaluations, index=evaluation_index)
+    models = available_models(experiment, evaluation)
     if not models:
         st.error(f"No evaluated models were found for {experiment}.")
         st.stop()
     model_index = models.index(defaults.model) if defaults.model in models else 0
     candidate = st.sidebar.selectbox("Model", models, index=model_index)
-    detail, summary = load_evaluation(experiment, candidate)
+    directory = ARTIFACTS / experiment / evaluation / candidate
+    revision = tuple((directory / name).stat().st_mtime_ns for name in ("external_predictions.csv", "summary.json"))
+    detail, summary = load_evaluation(experiment, candidate, evaluation, revision)
+    magnification = summary.get("magnification", {})
+    if magnification.get("enabled"):
+        base, grid = magnification["training_grid"], magnification["grid"]
+        st.caption(f"DINO grid: {base}x{base} -> {grid}x{grid} | Zoom: {magnification['effective_zoom']:.3f} | "
+                   f"Mode: {magnification['mode']}")
 
     filters = ["All", "Species correct", "Species wrong", "Genus correct, species wrong", "Genus wrong",
                "Inside top-5", "Outside top-5", "Unsupported species"]
@@ -277,7 +312,7 @@ def main():
         st.subheader(f"Top-5 predictions from {candidate}")
         if not image_path.is_file():
             st.stop()
-        direct, ranking = calculate_ranking(experiment, candidate, image_path)
+        direct, ranking = calculate_ranking(experiment, candidate, image_path, evaluation=evaluation)
         display = ranking.copy()
         display["Correct species"] = display["Species ID"].eq(row.true_species_id)
         display["Correct genus"] = display["Species"].map(scientific_genus).str.casefold().eq(

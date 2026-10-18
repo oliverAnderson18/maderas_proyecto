@@ -32,6 +32,8 @@ dino:
   model: dinov2_vits14
   image_size: 224
   batch: 8
+  tiles: 1  # Training grid per side; changing this requires new vectors/classifiers/centroids
+  tile_batch: 2  # Maximum DINO patches per forward pass
 classifier:
   select_representation: fusion  # fusion, yolo, dino or auto
   rotation_angles: [0, 90, 180, 270]
@@ -55,6 +57,32 @@ classifier:
 genus_distance:
   enabled: true
   metric: cosine  # cosine, euclidean or mahalanobis; DINO species centroids, fitted only on train
+
+augment:
+  views_per_image: 0  # Additional TRAIN views. 0 preserves the previous pipeline.
+  rotation_angles: [0, 90, 180, 270]
+  flip_types: [none, horizontal, vertical, both]
+  scale: [0.7, 1.0]
+  color: 0.5
+  clahe_probability: 0.5
+  clahe_clip_limit: 2.0
+  clahe_tile_grid: 8
+
+external_preprocess:
+  crop_wood: true  # Applied only by the explicit prepare-external command.
+  mask_side: 400
+  relative_level: 0.5
+  min_level: 30
+  erosion: 0.01
+  review_fraction: 0.6
+
+magnification:
+  enabled: false  # External correction only; --zoom also enables it for one evaluation
+  mode: manual  # manual or auto (unsupervised batch adaptation, not physical calibration)
+  zoom: 1.0  # External/training LINEAR field-of-view ratio; 2 means twice the width
+  grids: [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16]
+  sample_size: 30
+  min_gain: 0.05  # Required relative median cosine-distance improvement over the training grid
 
 analysis:
   split: test

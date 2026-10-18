@@ -44,7 +44,7 @@ def analyze(cfg):
     labels = selected.species_id.to_numpy()
     species = sorted(set(labels))
     summaries = {}
-    for representation in ("yolo", "dino", "fusion"):
+    for representation in (("dino",) if cfg["data"].get("mode") == "dino" else ("yolo", "dino", "fusion")):
         directory = out / representation
         directory.mkdir()
         transformer = BlockFeatures(representation).fit(train)

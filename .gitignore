@@ -11,6 +11,9 @@ weights/
 test_images/
 test_images_ext/
 test_images_genero/
+test_images_EUTR_100/
+test_images_NO_EUTR/
+test/
 
 *.pt
 *.joblib

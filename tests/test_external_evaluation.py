@@ -8,11 +8,47 @@ import numpy as np
 
 from evaluate_external import build_summary, evaluate, load_experiment_config, main, scientific_genus
 import json
+import importlib.util
 import shutil
 import uuid
 
 
 class ExternalGenusEvaluationTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("streamlit"), "Streamlit demo dependency is optional")
+    def test_zoom_viewer_uses_saved_rankings_without_loading_models(self):
+        import external_evaluation_app as viewer
+        root = Path(__file__).resolve().parents[1] / "artifacts/test_tmp" / uuid.uuid4().hex
+        directory = root / "trial/external_evaluation_zoom/dino_rf"
+        directory.mkdir(parents=True)
+        try:
+            image = root / "1.jpg"
+            pd.DataFrame({"candidate": ["dino_rf"]}).to_csv(directory.parent / "model_comparison.csv", index=False)
+            (directory / "external_predictions.csv").touch()
+            (directory / "summary.json").write_text("{}")
+            # A stale model directory must not appear in this evaluation's model selector.
+            stale = directory.parent / "dino_svm"
+            stale.mkdir()
+            (stale / "external_predictions.csv").touch()
+            (stale / "summary.json").write_text("{}")
+            pd.DataFrame([
+                {"image": str(image), "rank": 1, "species_id": "0001", "species_name": "Quercus robur",
+                 "probability": .7, "predicted_species": "0001"},
+                {"image": str(image), "rank": 2, "species_id": "0003", "species_name": "Pinus pinea",
+                 "probability": .3, "predicted_species": "0001"},
+            ]).to_csv(directory / "rankings.csv", index=False)
+            with patch.object(viewer, "ARTIFACTS", root), \
+                 patch.object(viewer, "load_runtime", side_effect=AssertionError("No neural extraction in viewer")):
+                self.assertEqual(viewer.available_experiments(), ["trial"])
+                self.assertEqual(viewer.available_evaluations("trial"), ["external_evaluation_zoom"])
+                self.assertEqual(viewer.available_models("trial", "external_evaluation_zoom"), ["dino_rf"])
+                direct, ranking = viewer.calculate_ranking("trial", "dino_rf", image,
+                                                           evaluation="external_evaluation_zoom")
+            self.assertEqual(direct, "0001")
+            self.assertEqual(ranking["Species ID"].tolist(), ["0001", "0003"])
+            self.assertEqual(ranking.Confidence.tolist(), [.7, .3])
+        finally:
+            shutil.rmtree(root)
+
     def test_scientific_genus_uses_first_word(self):
         self.assertEqual(scientific_genus("  Quercus\u00a0robur L.  "), "Quercus")
         self.assertEqual(scientific_genus(""), "")
@@ -101,6 +137,29 @@ class ExternalGenusEvaluationTests(unittest.TestCase):
             shutil.rmtree(root)
 
     def test_external_main_adds_centroids_without_changing_species_results(self):
+        self.check_external_main()
+
+    def test_cpu_override_does_not_modify_saved_extraction_config(self):
+        self.check_external_main(device="cpu")
+
+    def test_manual_zoom_skips_yolo_and_preserves_baseline_results(self):
+        self.check_external_main(zoom="2", models=["dino_rf"])
+
+    def test_explicit_exclusions_omit_missing_images_and_keep_metrics_denominator(self):
+        self.check_external_main(exclude=True)
+
+    def test_unexcluded_missing_images_still_raise(self):
+        from evaluate_external import find_numbered_images
+        root = Path(__file__).resolve().parents[1] / "artifacts/test_tmp" / uuid.uuid4().hex
+        root.mkdir(parents=True)
+        try:
+            (root / "1.jpg").touch()
+            with self.assertRaisesRegex(FileNotFoundError, r"\[17, 23\]"):
+                find_numbered_images(root, [1, 17, 23])
+        finally:
+            shutil.rmtree(root)
+
+    def check_external_main(self, device=None, zoom=None, models=None, exclude=False):
         from maderas.classify import GenusDistance
         root = Path(__file__).resolve().parents[1] / "artifacts/test_tmp" / uuid.uuid4().hex
         root.mkdir(parents=True)
@@ -124,29 +183,69 @@ class ExternalGenusEvaluationTests(unittest.TestCase):
             vectors = pd.DataFrame({"dino_0": [-2., 2.], "dino_1": [-1., 1.]})
             truth = pd.DataFrame({"number": [1, 2], "true_species_id": ["0001", "9999"],
                                   "true_species_name": ["Quercus robur", "Fagus sylvatica"]})
+            if exclude:
+                truth = pd.concat([truth, pd.DataFrame({"number": [17, 23],
+                    "true_species_id": ["0001", "0001"],
+                    "true_species_name": ["Quercus robur", "Quercus robur"]})], ignore_index=True)
             classifier = SimpleNamespace(
                 steps=[("model", object())], classes_=["0001", "0002", "0003"],
                 predict=lambda rows: ["0002", "0003"],
                 predict_proba=lambda rows: np.array([[.2, .7, .1], [.05, .05, .9]]),
             )
-            config = {"run_dir": str(experiment), "genus_distance": {"enabled": True, "metric": "cosine"}}
+            saved_yolo = {"device": "auto", "imgsz": 800, "max_det": 600}
+            config = {"run_dir": str(experiment), "yolo": saved_yolo,
+                      "dino": {"tiles": 1},
+                      "genus_distance": {"enabled": True, "metric": "cosine"}}
             argv = ["evaluate_external.py", "trial", "--images-dir", str(images), "--xlsx", str(excel), "--top-k", "2"]
+            if device is not None:
+                argv += ["--device", device]
+            if exclude:
+                argv += ["--exclude-numbers", "17", "23"]
+            if zoom is not None:
+                argv += ["--zoom", zoom]
+                (experiment / "external_evaluation").mkdir()
+                (experiment / "external_evaluation/model_comparison.csv").write_text("old baseline")
+            if models:
+                argv += ["--models", *models]
+                (experiment / "classifiers/fusion_rf.joblib").touch()
             with patch("evaluate_external.ROOT", root), patch("sys.argv", argv), \
                  patch("evaluate_external.load_truth", return_value=truth), \
                  patch("evaluate_external.load_experiment_config", return_value=(config, {})), \
                  patch("evaluate_external.load_species_names", return_value={
                      "0001": "Quercus robur", "0002": "Quercus ilex", "0003": "Pinus pinea"}), \
-                 patch("evaluate_external.extract_external_vectors", return_value=vectors), \
+                 patch("evaluate_external.extract_external_vectors", return_value=vectors) as extraction, \
                  patch("maderas.classify.load_genus_model", return_value=genus), \
+                 patch("maderas.features.Extractor", return_value=SimpleNamespace()) as factory, \
                  patch("evaluate_external.joblib.load", return_value=classifier):
                 main()
-            detail = pd.read_csv(experiment / "external_evaluation/dino_rf/external_predictions.csv")
+            actual_yolo = extraction.call_args.args[0]["yolo"]
+            self.assertEqual(actual_yolo["device"], device or "auto")
+            self.assertEqual(actual_yolo["imgsz"], 800)
+            self.assertEqual(actual_yolo["max_det"], 600)
+            self.assertEqual(saved_yolo["device"], "auto")
+            self.assertFalse(extraction.call_args.kwargs["include_yolo"])
+            self.assertEqual(extraction.call_args.kwargs["tiles"], 2 if zoom else 1)
+            output = experiment / ("external_evaluation_zoom" if zoom else "external_evaluation")
+            detail = pd.read_csv(output / "dino_rf/external_predictions.csv")
             self.assertEqual(detail.predicted_genus_distance.tolist(), ["Quercus", "Pinus"])
             self.assertEqual(detail.genus_distance_supported.tolist(), [True, False])
-            summary = json.loads((experiment / "external_evaluation/dino_rf/summary.json").read_text())
+            summary = json.loads((output / "dino_rf/summary.json").read_text())
             self.assertEqual(summary["direct_accuracy"], 0.)
             self.assertEqual(summary["genus_distance_accuracy"], .5)
             self.assertEqual(summary["genus_distance_supported_accuracy"], 1.)
+            self.assertEqual(summary["requested_inference_device"], device or "auto")
+            self.assertEqual(summary["excluded_numbers"], [17, 23] if exclude else [])
+            self.assertEqual(summary["truth_rows_before_exclusion"], 4 if exclude else 2)
+            self.assertEqual(summary["evaluated_images"], 2)
+            self.assertEqual(extraction.call_args.args[2], [images / "1.jpg", images / "2.jpg"])
+            self.assertEqual(detail.number.tolist(), [1, 2])
+            rankings = pd.read_csv(output / "dino_rf/rankings.csv", dtype={"species_id": str})
+            self.assertEqual(len(rankings), 4)
+            self.assertEqual(rankings.species_id.iloc[0], "0002")
+            if zoom:
+                self.assertEqual(summary["magnification"]["grid"], 2)
+                self.assertEqual((experiment / "external_evaluation/model_comparison.csv").read_text(), "old baseline")
+                factory.assert_called_once_with(config, load_yolo=False)
         finally:
             shutil.rmtree(root)
 

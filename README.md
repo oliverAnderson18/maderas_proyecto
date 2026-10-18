@@ -1,319 +1,572 @@
-# Maderas: YOLO11 + DINOv2 + clasificación de especies
+# Maderas: clasificación de especies y predicción de género
 
-Un pipeline nuevo a partir de `raw_selected`, organizado en etapas pequeñas y con
-una configuración común. Los scripts antiguos no son dependencias del código.
+Pipeline de imágenes macroscópicas de madera con YOLO11-seg, DINOv2 y
+clasificadores Random Forest, SVM y KNN. Compara tres representaciones:
+anatomía predicha por YOLO, características visuales de DINO y su fusión.
+También puede predecir el género mediante distancias a centroides de especies.
 
-Cada imagen produce dos bloques de características: estadísticas de estructuras
-anatómicas **predichas** por YOLO11-seg y un descriptor visual de DINOv2. Se juntan
-en un vector que alimenta Random Forest o SVM. Por defecto se elige entre RF y SVM
-usando el vector combinado; también se comparan ambos bloques por separado.
+## Modos de datos: COCO y DINO sin COCO
 
-```mermaid
-flowchart LR
-    A[raw_selected: imágenes + COCO] --> B[Filtrar polígonos pequeños]
-    B --> C[Splits por especie y cobertura anatómica]
-    C --> D[Entrenar YOLO11 con train; seleccionar con val]
-    D --> E[Rasgos anatómicos predichos]
-    C --> F[DINOv2 congelado: vector visual]
-    E --> G[Normalizar bloques con train y concatenar]
-    F --> G
-    G --> H[Entrenar RF y SVM con train]
-    H --> I[Elegir modelo con val]
-    I --> J[Evaluación final con test]
-    G --> K[PCA, similitudes y distancias intra/interespecie]
+El comportamiento del pipeline lo determina exclusivamente `data.mode` en el
+YAML:
+
+- `data.mode: coco` es el modo original. `raw_dir` debe contener `images/`, el
+  archivo COCO y las anotaciones; se entrenan y usan YOLO, DINO y, si se pide,
+  la fusión de ambos.
+- `data.mode: dino` activa el modo sin COCO. `raw_dir` es una carpeta plana de
+  fotografías y no se leen anotaciones ni se carga YOLO. En este modo,
+  `classifier.select_representation` debe ser `dino`.
+
+Por tanto, el flujo descrito a continuación se ejecuta solo cuando el YAML
+contiene `data.mode: dino`. Cambiar ese valor a `coco` conserva el flujo
+original basado en anotaciones.
+
+### Entrenamiento DINO sin COCO: `test_images_EUTR_100`
+
+`config.local.yaml` configura actualmente `data.mode: dino`, una carpeta plana
+`data.raw_dir: test_images_EUTR_100`, `classifier.select_representation: dino`
+y `run_dir: artifacts/experiment_new_input`. Cada archivo debe empezar por el
+identificador de especie seguido de `-` o `_`, por ejemplo `0030-1.JPG`. El
+identificador se busca en `data/raw_selected/especies.json` para recuperar el
+nombre científico. No se leen anotaciones COCO ni se carga YOLO.
+
+En esta configuración, `data.eutr_species_xlsx: null` desactiva el filtro EUTR
+para incluir todas las especies presentes en la carpeta. Para aplicar de nuevo
+ese filtro, se indica la ruta del Excel y su hoja en el YAML.
+
+Desde la raíz del proyecto, con `maderas_limpio` activado:
+
+```powershell
+python -m maderas doctor --config config.local.yaml
+python -m maderas audit-data --config config.local.yaml  # opcional
+python -m maderas prepare --config config.local.yaml
+python -m maderas extract --config config.local.yaml
+python -m maderas train-classifiers --config config.local.yaml
+python -m maderas analyze --config config.local.yaml
 ```
 
-## 1. Instalación
+`prepare` divide por especie en train, val y test y mantiene juntas las copias
+idénticas. `extract` crea únicamente vectores DINO de 384 valores, además de
+las vistas aumentadas de train configuradas. `train-classifiers` ajusta
+`dino_rf`, `dino_svm` y `dino_knn`, selecciona por F1 macro de validación y
+evalúa el elegido una única vez en test; también ajusta centroides de género si
+están habilitados. `train-yolo` no está disponible en este modo.
 
-Python 3.10 o superior. Puedes usar tu entorno `maderas` actual o uno nuevo:
+`audit-data` inspecciona los archivos y el filtrado sin crear el dataset de
+entrenamiento. Las fotos de piezas distintas no pueden agruparse si no existen
+identificadores de pieza. Para iniciar otro entrenamiento, asigna un `run_dir`
+nuevo; no reutilices una carpeta de experimento ya creada.
+
+## 1. Entorno y directorio de trabajo
+
+Los ejemplos siguientes son para PowerShell y se ejecutan desde la raíz del proyecto:
+
+```powershell
+conda activate maderas_limpio
+Set-Location "C:\Users\oliga\Desktop\CDIA\CDIA-4\TFG\maderas_proyecto"
+```
+
+Para una instalación nueva, Python 3.10 o superior:
 
 ```powershell
 conda create -n maderas_limpio python=3.10 -y
 conda activate maderas_limpio
-python -m pip install -e ".[demo]"
+python -m pip install -e ".[demo,external]"
 ```
 
-Instala una combinación compatible de PyTorch/torchvision para tu CUDA si necesitas
-GPU. `python -c "import torch; print(torch.cuda.is_available())"` permite comprobarla.
-El código fija Ultralytics a la versión comprobada localmente, 8.4.147, y usa
-scikit-learn 1.7.x. Las versiones reales se registran en cada experimento.
-`streamlit` es opcional: `pip install -e .` instala el pipeline sin la demo.
+El extra `demo` instala Streamlit; `external` instala soporte HEIC mediante
+pillow-heif. Con un entorno ya instalado, no es necesario recrearlo.
+Comprueba que PyTorch y torchvision sean compatibles con tu GPU/CUDA:
 
-## 2. Datos y configuración
+```powershell
+python -c "import torch; print(torch.__version__); print(torch.cuda.is_available())"
+```
 
-La entrada mínima es:
+Las versiones de dependencias se definen en `pyproject.toml` y las versiones
+reales se registran en los experimentos. DINOv2 y los pesos base de YOLO pueden
+descargarse la primera vez. Conserva sus hashes y la revisión del código DINO
+para reproducir un experimento.
+
+## 2. Configuración y datos
+
+Esta sección describe principalmente la estructura del modo `coco`. Para el
+modo `dino`, la configuración activa y los comandos específicos están al inicio
+del documento.
+
+Solo se utilizan `config.yaml` y `config.local.yaml`. Los comandos de esta guía
+usan el local. No hace falta ningún YAML adicional para el aumento de datos.
+
+- `config.yaml`: plantilla; expone el aumento con `augment.views_per_image: 0`.
+- `config.local.yaml`: configuración de trabajo; actualmente apunta a
+  `artifacts/experiment_new_input`, con cuatro vistas adicionales de train
+  y `dino.tiles: 2` para el modo DINO sin COCO.
+- `run_dir` identifica el experimento completo. Para un entrenamiento nuevo,
+  cambia ese valor a una carpeta nueva, por ejemplo
+  `artifacts/experiment_augmentation_002`. No reutilices una carpeta entrenada
+  para cambiar sus datos, aumentos o descriptores.
+- En `evaluate_external.py`, el argumento `experiment_augmentation` es el
+  nombre de la carpeta dentro de `artifacts/`, no la ruta al YAML.
+  Cámbialo también en los comandos si eliges otro experimento.
+- Las rutas relativas del YAML se resuelven desde ese archivo. Las rutas de
+  entrada/salida escritas en los comandos se indican desde la raíz del proyecto.
+
+Entrada de entrenamiento:
 
 ```text
-raw_selected/
+data/raw_selected/
   images/
     0003-1.jpg
     ...
   instances_selected.json
+  especies.json
+  2026_03_23 Listado maderas EUTR marcadas 1.xlsx
 ```
 
-El COCO determina las clases anatómicas y las anotaciones. El identificador de
-especie sale del prefijo del nombre de la imagen, conservando los ceros iniciales.
-Antes de crear los splits, `prepare` conserva únicamente los IDs incluidos en el
-catálogo EUTR configurado mediante `data.eutr_species_xlsx`. Las filas sin código no
-añaden ninguna especie y una celda con varios códigos, como `0700/0701`, incorpora
-ambos. El informe de preparación registra las especies e imágenes descartadas.
-Los `labels/`, CSV y splits antiguos no se usan para construir el nuevo experimento.
+El COCO aporta estructuras anatómicas y polígonos/RLE. El prefijo del nombre
+aporta el ID de especie; `especies.json` lo relaciona con el nombre científico.
+`prepare` conserva solo los IDs del catálogo EUTR configurado mediante
+`data.eutr_species_xlsx` y `data.eutr_species_sheet`. Registra especies
+excluidas, imágenes ausentes, partes filtradas y cobertura por split.
 
-`config.yaml` es la plantilla portable. **`config.local.yaml` ya apunta a
-`data/raw_selected` de este proyecto**, al peso base de YOLO11 y a la
-caché local de DINOv2 de este equipo. Modifica esas rutas si cambian. No se incluyen
-los 2 GB de imágenes ni pesos en el repositorio. Las rutas relativas se resuelven
-desde el YAML, no desde el directorio donde abres la terminal.
+El filtro `filter.min_area_fraction` es una fracción del área de la imagen:
+0,001 equivale al 0,1 % y 0,003 al 0,3 %. El local actual usa 0,001.
+Las imágenes sin polígonos válidos no se eliminan: reciben etiquetas vacías.
 
-Parámetros que normalmente cambiarás:
+## 3. Entrenamiento completo de un experimento nuevo
 
-| Parámetro | Significado | Valor inicial |
-|---|---|---|
-| `run_dir` | Carpeta de un experimento nuevo | `artifacts/experimento_001` |
-| `data.eutr_species_xlsx` | Catálogo de especies permitidas | Libro EUTR de `raw_selected` |
-| `filter.min_area_fraction` | Área mínima / área de imagen | `0.003` = 0,3 % |
-| `split.fractions` | Proporciones train/val/test | 70/15/15 |
-| `seed` | Aleatoriedad reproducible | 42 |
-| `yolo.epochs` / `patience` | Máximo de épocas / parada temprana | 100 / 20 |
-| `yolo.imgsz` / `batch` | Resolución y lote del segmentador | 800 / 4 |
-| `yolo.device` | `auto`, `cpu` o índice de GPU | `auto` |
-| `dino.image_size` | Recorte central para el descriptor DINOv2 | 224 |
-| `classifier.select_representation` | `fusion`, `yolo`, `dino` o `auto` | `fusion` |
+**Si el experimento ya está entrenado y solo quieres probar fotos externas,
+ve directamente al apartado 5.** No repitas `prepare`, `extract` o el
+entrenamiento sobre sus carpetas existentes.
 
-El umbral de 0,003 se tomó del filtro heredado. A 1500×1500 píxeles corresponde a
-6750 píxeles cuadrados. **Es un filtro fuerte**: comprueba el informe por clase y
-elige el umbral antes de mirar los resultados de test. No se eliminan las imágenes
-que se quedan sin polígonos; se guardan como imágenes con etiquetas vacías.
-
-## 3. Comandos completos
-
-Ejecuta desde la raíz de este repositorio:
+Antes de empezar, configura un `run_dir` nuevo en `config.local.yaml`.
+Después ejecuta las etapas en este orden:
 
 ```powershell
+# Comprueba rutas, versiones y disponibilidad de CUDA.
 python -m maderas doctor --config config.local.yaml
 
-# Inspección previa: calcula filtrado y splits, sin copiar imágenes ni entrenar.
+# Opcional: inspecciona datos, filtros y splits sin crear el dataset YOLO.
 python -m maderas audit-data --config config.local.yaml
 
-# Construye etiquetas y particiones nuevas.
+# Construye etiquetas, manifiesto y particiones train/val/test.
 python -m maderas prepare --config config.local.yaml
 
-# Fine-tuning YOLO11-seg: esta es la etapa larga.
+# Entrena YOLO11-seg con train; el checkpoint se selecciona con val.
 python -m maderas train-yolo --config config.local.yaml
 
-# Usa el best.pt de ESTE experimento y DINOv2 para todas las imágenes.
+# Extrae originales y, si se ha activado, vistas adicionales solo de train.
 python -m maderas extract --config config.local.yaml
 
-# Entrena seis candidatos, elige RF/SVM con fusión en val y evalúa el elegido en test.
+# Entrena nueve candidatos; selecciona en val y evalúa el elegido en test.
+# También ajusta los centroides si genus_distance.enabled es true.
 python -m maderas train-classifiers --config config.local.yaml
 
-# Representaciones visuales, distancias y similitudes.
+# Genera PCA, similitudes, distancias y gráficas.
 python -m maderas analyze --config config.local.yaml
-
-# Imagen nueva: misma extracción y mismo clasificador seleccionado.
-python -m maderas predict --config config.local.yaml --image "ruta/a/imagen.jpg"
-
-# Evaluar con tests tu experimento.
-python evaluate_external.py <experimento>
-
-# Interfaz
-python -m streamlit run external_evaluation_app.py -- --experiment <experimento>
 ```
 
-Las etapas no sobrescriben experimentos existentes. Para cambiar el filtro, los
-splits o repetir la comparación usa otro `run_dir`, por ejemplo
-`artifacts/area_0001_seed42`. `audit-data` escribe en `data_audit/` y no sustituye
-`prepare`. Si falla una etapa después de crear su carpeta, conserva sus archivos
-para el diagnóstico y utiliza un experimento nuevo para repetirla.
+Los nueve candidatos son `{yolo,dino,fusion}_{rf,svm,knn}`.
+`classifier.select_representation` limita la selección a `fusion`, `yolo`
+o `dino`; `auto` permite elegir entre todas las representaciones.
+La selección se hace por F1 macro de especie en validación, no mirando test.
 
-Solo el entrenamiento interrumpido tiene reanudación explícita:
+Las etapas principales protegen sus carpetas existentes. Si una ejecución
+deja una etapa incompleta, conserva los archivos para diagnóstico; no supongas
+que se puede relanzar o reanudar cualquier etapa automáticamente.
+Solo `train-yolo` ofrece reanudación explícita:
 
 ```powershell
-python -m woodlab train-yolo --config config.local.yaml --resume
+python -m maderas train-yolo --config config.local.yaml --resume
 ```
 
-Necesita `yolo/weights/last.pt` y la configuración original. Un checkpoint ya
-finalizado puede no ser reanudable; se conserva el error original de Ultralytics.
+Necesita `yolo/weights/last.pt` y la configuración original. Un entrenamiento
+ya finalizado puede no admitir más reanudación en Ultralytics.
 
-Los pesos de YOLO y DINOv2 pueden descargarse la primera vez con `config.yaml`.
-La configuración local usa archivos/código en caché. Registra el hash de ambos
-modelos para detectar cambios; para repetir en otro equipo conserva también una
-copia o revisión fija del código DINOv2 usado.
+## 4. Aumento de datos: solo train
 
-## 4. Qué significa «balanceado»
+Los parámetros se encuentran en el bloque `augment` de ambos YAML:
 
-Se conservan aproximadamente las proporciones de cada especie y las proporciones
-globales 70/15/15. Esto no convierte todas las especies en clases del mismo tamaño.
-RF y SVM usan ponderación de clases para compensar diferencias de frecuencia.
+```yaml
+augment:
+  views_per_image: 4
+  rotation_angles: [0, 90, 180, 270]
+  flip_types: [none, horizontal, vertical, both]
+  scale: [0.7, 1.0]
+  color: 0.5
+  clahe_probability: 0.5
+  clahe_clip_limit: 2.0
+  clahe_tile_grid: 8
+```
 
-- Cada especie debe tener al menos tres imágenes distintas; de lo contrario se
-  detiene la preparación para que la decisión sobre esa especie sea explícita.
-- Los duplicados exactos, detectados por SHA-256, quedan en un solo split.
-- Se prueban asignaciones reproducibles para mejorar la cobertura y el reparto de
-  los 14 rasgos anatómicos, manteniendo las cuotas por especie.
-- Si un rasgo es demasiado raro para estar en todos los splits, el informe lo
-  muestra. La cobertura es un objetivo adicional, no una promesa imposible.
-- No se usan IDs de espécimen porque no están disponibles. Fotos distintas de una
-  misma pieza podrían quedar repartidas; esta limitación acompaña las métricas.
+| Parámetro | Función | Cómo desactivarlo |
+|---|---|---|
+| `views_per_image` | Vistas adicionales por foto original de train | `0` desactiva todo |
+| `rotation_angles` | Un giro aleatorio de cuarto de vuelta por vista | `[0]` |
+| `flip_types` | Una opción: ninguna, horizontal, vertical o ambas | `[none]` |
+| `scale` | Fracción de cada lado conservada en un recorte aleatorio | `[1.0, 1.0]` |
+| `color` | Intensidad de cambios de brillo, contraste, saturación y ganancias RGB | `0` |
+| `clahe_probability` | Probabilidad de CLAHE sobre luminancia | `0` |
+| `clahe_clip_limit` | Límite del contraste local de CLAHE | Positivo; se ignora si la probabilidad es 0 |
+| `clahe_tile_grid` | Cuadrícula local de CLAHE, no parches de DINO | Se ignora si la probabilidad es 0 |
 
-Con duplicados agrupados o especies de muy pocos ejemplos, las proporciones por
-imagen pueden alejarse del objetivo. Se publican los recuentos efectivos.
+Las transformaciones se pueden combinar. Con `color: 0.5`, brillo y contraste
+varían entre 0,85 y 1,15; saturación entre 0,80 y 1,20; ganancias RGB entre
+0,95 y 1,05 por canal. CLAHE modifica el canal L de Lab, no convierte la salida
+a escala de grises. `scale: [0.7, 1.0]` conserva entre el 70 % y el 100 %
+de cada lado: el mínimo de área es aproximadamente el 49 %.
 
-## 5. Resultados
+Las vistas se generan después de fijar los splits. YOLO y DINO recalculan sus
+vectores sobre **la misma imagen transformada**. Los nueve clasificadores,
+sus escaladores y los centroides usan originales de train más vistas.
+Esta etapa no ajusta los pesos neuronales de YOLO ni DINO; el entrenamiento
+de YOLO sigue siendo una etapa anterior independiente.
 
-Dentro de `run_dir`:
+Las métricas de train, val y test cuentan fotografías originales, no las
+vistas adicionales. Las vistas no son nuevos especímenes independientes.
+El aumento busca robustez frente a variaciones similares a las simuladas;
+no garantiza mejora externa ni reproduce otro plano anatómico de corte.
+
+`augment.rotation_angles` controla estos giros de entrenamiento.
+El campo antiguo `classifier.rotation_angles` no activa promediado de
+probabilidades por rotaciones durante la inferencia.
+
+## 5. Probar test_images_EUTR_100 con recortes
+
+Ejemplo para el experimento ya entrenado `experiment_augmentation`.
+La carpeta de entrada debe contener las fotos directamente, sin subcarpetas,
+con nombres como `0003-1.JPG` o `0003_foto.jpg`.
+El ID inicial debe existir en `especies.json`; el nombre se usa como etiqueta,
+no se infiere del contenido.
+
+### 5.1. Preparar la región útil de madera
+
+```powershell
+python -m maderas prepare-external --config config.local.yaml `
+  --input test_images_EUTR_100 `
+  --output artifacts/external_inputs/eutr_100_roi
+```
+
+La salida debe ser nueva y estar fuera de la entrada. **Si ya tienes
+`artifacts/external_inputs/eutr_100_roi/manifest.csv`, no repitas esta orden
+sobre la misma carpeta: revisa los recortes y pasa a la evaluación.**
+Para cambiar parámetros de recorte, usa otra salida y su nuevo manifiesto.
+
+`prepare-external` necesita que exista el dataset preparado del `run_dir`
+local, pero no necesita haber entrenado los modelos. Conserva las fotos
+originales y produce:
 
 ```text
-dataset/
-  images/{train,val,test}/   imágenes enlazadas o copiadas
-  labels/{train,val,test}/   etiquetas YOLO nuevas
-  data.yaml                 entrada de Ultralytics
-  manifest.csv              imagen, especie, split, rutas y hashes
-  preparation_report.json   descartes, ausentes y cobertura
-  species_by_split.csv      balance por especie
-  traits_by_split.csv        balance por rasgo anatómico
-yolo/
-  weights/{best,last}.pt
-  results.csv               pérdidas y métricas de segmentación de Ultralytics
-  provenance.json           vínculo entre checkpoint y dataset
-features/
-  vectors.csv               todos los vectores con metadatos
-  schema.json               columnas, dimensiones, modelos y preprocesado
-classifiers/
-  {yolo,dino,fusion}_{rf,svm}.joblib
-  best.joblib
-  validation_comparison.csv
-  test_metrics.json
-  test_predictions.csv
-  per_species_report.csv
-  confusion_matrix.csv
-  per_genus_report.csv
-  genus_confusion_matrix.csv
-analysis/
-  {yolo,dino,fusion}/
-    pca.png / pca_coordinates.csv
-    species_similarity.png / species_cosine_similarity.csv
-    image_cosine_similarity.csv / image_index.csv
-    intra_inter.png / within_species.csv
-  split_balance.png
-  test_confusion_normalized.png
-  similarity_summary.json
-  README.md
+artifacts/external_inputs/eutr_100_roi/
+  images/        JPEG numerados, orientados mediante EXIF y recortados
+  review/        miniaturas originales con la caja de recorte en rojo
+  manifest.csv   etiquetas, rutas, procedencia, coordenadas y hashes
+  skipped.csv    duplicados exactos excluidos del dataset interno
+  summary.json   recuentos, parámetros y fotos marcadas para revisión
 ```
 
-Las métricas principales por especie son accuracy, balanced accuracy, F1 macro,
-F1 ponderado, precision macro, recall macro y top-k. También se informa de accuracy,
-balanced accuracy, F1 macro y top-k por género, obtenido de la primera palabra del
-nombre científico. La comparación de los seis candidatos es de **validación**, pero
-la elección continúa basándose en el F1 macro por especie. Solo el elegido recibe
-evaluación de test; no se elige el modelo mirando test ni se refita con test.
+Revisa todas las hojas de `review/`, especialmente las alertas.
+El recorte es una estimación por brillo: busca el mayor cuadrado en la
+componente luminosa principal, rellena huecos solo en la máscara y aplica un
+margen de erosión. **No es segmentación anatómica ni garantiza reconocer
+correctamente madera oscura.** Los parámetros están en `external_preprocess`:
 
-Los análisis muestran por defecto las imágenes de test, con normalización y PCA
-ajustadas exclusivamente en train. Las matrices entre especies comparan centroides;
-`within_species.csv` resume cuánto se parecen imágenes de una misma especie y cuál
-es la especie vecina más próxima. Consulta [docs/metodologia.md](docs/metodologia.md)
-para interpretar las escalas y las limitaciones.
+```yaml
+external_preprocess:
+  crop_wood: true
+  mask_side: 400
+  relative_level: 0.5
+  min_level: 30
+  erosion: 0.01
+  review_fraction: 0.6
+```
 
-## 6. Pruebas y verificación
+`crop_wood: false` exporta la foto orientada sin recorte. `mask_side` limita
+la copia usada para estimar la máscara, no la resolución final.
+El umbral es `max(min_level, relative_level * mediana_central)`.
+`erosion: 0` quita el margen; `review_fraction` marca recortes pequeños sin
+descartarlos automáticamente. Las imágenes sin región válida producen error.
+
+Se admiten JPG/JPEG, PNG, TIFF, BMP y HEIC/HEIF. HEIC requiere pillow-heif:
 
 ```powershell
-python -m unittest discover -s tests -v
-
-# Prueba opcional con YOLO y DINO reales, imágenes sintéticas y CPU.
-# Descarga DINOv2 si no existe la caché; --dino-repo acepta un repositorio local.
-python tests/smoke_models.py
+python -m pip install pillow-heif
 ```
 
-La segunda prueba hace actualizaciones PyTorch directas, carga/guarda YOLO, extrae
-vectores con DINOv2 y ejecuta RF/SVM, análisis e inferencia. No sustituye un
-entrenamiento real ni ejercita el Trainer completo de Ultralytics. El informe
-[verification/RESULTADOS.md](verification/RESULTADOS.md) especifica qué se comprobó
-durante la construcción y qué quedó limitado por el entorno.
+No se recorren subcarpetas ni se usan los archivos `._` de macOS.
+Se excluyen copias exactas del dataset interno, pero no se deduplican
+automáticamente las fotos externas entre sí. Las 12 copias conservadas al
+aplanar `test_images_EUTR_100` pueden contar varias veces si no se revisan.
 
-## 7. Organización del código
-
-| Módulo | Responsabilidad |
-|---|---|
-| `common.py` | Configuración, hashes y metadatos |
-| `prepare.py` | Conversión y filtro de polígonos/RLE |
-| `splits.py` | Estratificación y cobertura |
-| `segment.py` | Entrenamiento YOLO11 |
-| `features.py` | Descriptores anatómicos y DINOv2 |
-| `classify.py` | Normalización, RF/SVM y evaluación |
-| `analyze.py` | PCA, gráficas y similitudes |
-| `predict.py` | Inferencia sobre imágenes nuevas |
-| `cli.py` | Comandos de usuario |
-
-Las imágenes se leen de `raw_selected`. `prepare` intenta usar enlaces duros para
-ahorrar espacio; si el sistema no lo permite, copia las imágenes al experimento.
-No edites las imágenes originales después de preparar: si están enlazadas, ambos
-nombres apuntan al mismo contenido. Los hashes de imágenes y etiquetas se revisan
-antes de entrenar o extraer. Cada copia completa puede necesitar unos 2 GB.
-
-## External labelled evaluation
-
-After predicting the numbered images, compare them with the labelled Excel file in
-`data/raw_selected`:
+### 5.2. Evaluar las imágenes preparadas
 
 ```powershell
-python evaluate_external.py experiment_area_filter_0.001
+python evaluate_external.py experiment_augmentation `
+  --manifest artifacts/external_inputs/eutr_100_roi/manifest.csv `
+  --models dino_rf dino_svm dino_knn `
+  --batch 1 `
+  --output-name external_evaluation_eutr_100_roi
 ```
 
-The command extracts each external image once and evaluates every saved YOLO, DINO
-and fusion RF/SVM candidate. Each model receives its own
-`external_evaluation/<candidate>/summary.json` and `external_predictions.csv`.
-The root evaluation folder also contains a combined summary and model comparison.
-The CSV reports confidence, whether the true species appears in top-k, its position
-and its probability. It also reports genus accuracy from the first word of each
-scientific name, while species accuracy remains the primary result. Use `--top-k N`,
-`--batch N`, `--xlsx PATH`, `--images-dir PATH`
-or `--sheet NAME` when needed.
+No hace falta Excel: `--manifest` contiene las etiquetas y las rutas de
+las imágenes recortadas. El evaluador verifica sus hashes antes de inferir.
+No combines `--manifest` con `--xlsx`.
 
-Audit and preparation reports are also saved in `<run_dir>/verification/`.
-Each successful `audit-data` or `prepare` run refreshes the three reports there;
-reports under `data_audit/` and `dataset/` remain in their original locations.
-The root `verification/` folder contains historical construction results only.
+`--models dino_rf dino_svm dino_knn` evalúa solo DINO y evita cargar/ejecutar
+YOLO. No cambia los modelos entrenados. Sin `--models` se evalúan todos los
+candidatos guardados. El género por centroides, si está habilitado en el
+experimento, se evalúa también y se muestra separado del género derivado
+de la especie predicha.
 
-## Genus Prediction by DINO Centroids
+Resultados de este ejemplo:
 
-An auxiliary genus prediction can be enabled without changing the species classifiers:
+```text
+artifacts/experiment_augmentation/external_evaluation_eutr_100_roi/
+  model_comparison.csv
+  external_predictions.csv
+  summary.json
+  magnification.json
+  magnification_search.csv
+  dino_rf/   summary.json, external_predictions.csv, rankings.csv
+  dino_svm/  summary.json, external_predictions.csv, rankings.csv
+  dino_knn/  summary.json, external_predictions.csv, rankings.csv
+```
+
+Repetir la evaluación con el mismo `--output-name` actualiza esos resultados.
+Usa un nombre distinto, siempre `external_evaluation_<nombre>`, para conservar
+condiciones diferentes. No se reentrena ningún modelo con estas fotos.
+
+### 5.3. Abrir el visualizador
+
+```powershell
+python -m streamlit run external_evaluation_app.py -- `
+  --experiment experiment_augmentation `
+  --evaluation external_evaluation_eutr_100_roi
+```
+
+Abre la dirección que muestre Streamlit en la terminal. El visualizador muestra
+los recortes evaluados y sus rankings guardados, sin volver a extraer vectores
+para los resultados nuevos. No necesitas ejecutar antes `predict`.
+
+## 6. Otras carpetas y evaluación con Excel
+
+Para `test_images_genero`, la misma preparación permite otra salida:
+
+```powershell
+python -m maderas prepare-external --config config.local.yaml `
+  --input test_images_genero `
+  --output artifacts/external_inputs/genero_roi
+
+python evaluate_external.py experiment_augmentation `
+  --manifest artifacts/external_inputs/genero_roi/manifest.csv `
+  --models dino_rf dino_svm dino_knn --batch 1 `
+  --output-name external_evaluation_genero_roi
+
+python -m streamlit run external_evaluation_app.py -- `
+  --experiment experiment_augmentation `
+  --evaluation external_evaluation_genero_roi
+```
+
+Si ya existe el manifiesto, omite la preparación. Para otra carpeta con
+prefijos de especie, cambia `--input`, `--output`, `--manifest` y el nombre
+de evaluación de forma coherente.
+
+La ruta antigua con Excel sigue disponible para imágenes numeradas como
+`1.jpg`, `2.png`, etc. Por ejemplo, sin el recorte de `prepare-external`:
+
+```powershell
+python evaluate_external.py experiment_augmentation `
+  --images-dir test_images_ext `
+  --xlsx "test_images_ext/Listado fotos para prueba.xlsx" `
+  --models dino_rf dino_svm dino_knn --batch 1 `
+  --output-name external_evaluation_ext
+
+python -m streamlit run external_evaluation_app.py -- `
+  --experiment experiment_augmentation --evaluation external_evaluation_ext
+```
+
+La hoja por defecto es `ordenadas`; usa `--sheet` si tiene otro nombre.
+Debe contener `Numero`, `Codigo Madera` y `Especie`. Las filas sin número
+no se evalúan. Debe existir una imagen para cada número válido y no haber
+números repetidos. `--top-k N` controla el ranking evaluado.
+El script obtiene los vectores directamente: no necesita JSON de `predict`.
+
+Para `test_images`, las imagenes 17 y 23 se han retirado intencionadamente.
+Excluyelas tambien de las etiquetas y metricas de esta ejecucion, sin editar
+el Excel original:
+
+```powershell
+python evaluate_external.py experiment_augmentation `
+  --images-dir test_images `
+  --xlsx "data/raw_selected/Listado fotos para prueba.xlsx" `
+  --exclude-numbers 17 23 `
+  --models dino_rf dino_svm dino_knn --batch 1 `
+  --output-name external_evaluation_test_images
+```
+
+`--exclude-numbers` omite exclusivamente los numeros indicados, tanto de la
+inferencia como del denominador de las metricas. Los registra en `summary.json`.
+Si falta cualquier otra imagen etiquetada, se sigue produciendo un error.
+
+## 7. Género por centroides DINO
 
 ```yaml
 genus_distance:
   enabled: true
-  metric: cosine  # cosine, euclidean or mahalanobis
+  metric: mahalanobis  # cosine, euclidean o mahalanobis
 ```
 
-Only training DINO vectors fit the StandardScaler and species centroids in the L2-normalized space,
-and (for Mahalanobis) a shared Ledoit-Wolf covariance of within-species residuals.
-An image is assigned the genus of its nearest species centroid. Distances and the
-gap between the two nearest distinct genera are not probabilities; this branch
-does not detect unknown genera. Each genus needs at least one trained species.
+El escalador y los centroides por especie se ajustan solo con train, incluidas
+sus vistas aumentadas si existen. Los vectores se estandarizan y normalizan
+por L2. La salida es el género de la especie cuyo centro quede más cerca;
+el ranking compara géneros distintos tomando su menor distancia.
 
-`euclidean` measures straight-line distance between the transformed image vector
-and each species centroid. It uses the same train-fitted scaling and per-image L2
-normalization, but no covariance whitening and no extra centroid normalization.
+- `cosine`: distancia angular respecto a cada centro.
+- `euclidean`: distancia recta en el espacio transformado, sin blanqueo.
+- `mahalanobis`: usa una covarianza compartida estimada con LedoitWolf
+  sobre residuos intraespecie para ponderar las diferencias entre direcciones.
 
-`train-classifiers` also fits this branch when enabled. Existing experiments can
-reuse their vectors and species models without retraining YOLO or DINO:
+Las distancias y el margen entre géneros no son probabilidades. Esta rama no
+detecta géneros desconocidos: necesita alguna especie entrenada de cada género.
+Es independiente del clasificador de especie, por lo que sus métricas son
+iguales en los candidatos RF/SVM/KNN evaluados sobre las mismas fotos.
+
+`train-classifiers` ajusta esta rama si está activada. Para calcular otra
+métrica a partir de los vectores guardados, cambia `genus_distance.metric`
+en el YAML del mismo experimento y ejecuta:
 
 ```powershell
 python -m maderas train-genus --config config.local.yaml
 ```
 
-Results are saved separately under `artifacts/<experiment>/genus_distance/<metric>/`:
-`model.joblib`, `metadata.json`, `metrics.json`, train/val/test prediction tables,
-a per-genus report and a confusion matrix. Existing metric directories are never
-overwritten. Switch the YAML metric to train the other variant; choose it using
-validation, not the final external test. The last trained metric is recorded in
-`genus_distance/config.json` for external evaluation of older experiment snapshots.
+Se guarda en `genus_distance/<metric>/`; una carpeta de métrica existente
+no se sobrescribe. No hace falta reentrenar YOLO/DINO ni los clasificadores.
+El evaluador lee la última métrica guardada en `genus_distance/config.json`.
+Puedes añadir `--config config.local.yaml` a la evaluación para aplicar
+explícitamente sus opciones de género/inferencia: su `run_dir` debe coincidir
+con el experimento indicado y sus descriptores con los guardados.
 
-The usual external evaluation command includes the saved centroid prediction.
-An optional `--config config.local.yaml` explicitly uses that YAML's genus settings
-(its run_dir must match the requested experiment). Missing enabled models fail
-before GPU extraction. The external CSVs and viewer retain the original species
-and derived genus results, and add `predicted_genus_distance`, distance, margin,
-genus top-3, supported-genus flags and separate centroid-genus metrics. The genus
-branch is shared across all species classifiers, so its external metrics are the
-same for every RF/SVM/KNN candidate. Set `enabled: false` to disable this branch;
-use `--config` to apply that setting to external evaluation too.
+## 8. Zoom, tiling y memoria
+
+El tiling y la corrección de escala ya existentes son opciones independientes
+del aumento de train y del recorte externo. No se activan por usar recortes.
+
+- `dino.tiles: 1` mantiene una vista por imagen. Un valor N promedia los
+  descriptores de N × N celdas. Cambiarlo requiere extraer y entrenar otra vez
+  en un experimento nuevo; las dimensiones del descriptor no aumentan.
+- `dino.tile_batch` limita parches por pasada de DINO, no la cuadrícula.
+- `--zoom 2` significa una relación lineal de campo de visión externo/train
+  de 2. La cuadrícula de inferencia es `max(1, round(dino.tiles * zoom))`.
+  No es una medida física del objetivo ni depende solo de los píxeles.
+- `--zoom auto` prueba las cuadrículas de `magnification.grids` sobre una
+  muestra reproducible. Usa la mediana de distancia coseno al train de referencia,
+  incluidas vistas aumentadas si existen, y exige `min_gain` para cambiar
+  de cuadrícula. No usa etiquetas externas ni garantiza mejorar el acierto.
+- La corrección afecta a DINO, no a YOLO. Sin `--output-name`, una evaluación
+  con zoom usa `external_evaluation_zoom`; sin zoom usa `external_evaluation`.
+
+Ejemplo opcional de adaptación de escala sobre los mismos recortes:
+
+```powershell
+python evaluate_external.py experiment_augmentation `
+  --manifest artifacts/external_inputs/eutr_100_roi/manifest.csv `
+  --models dino_rf dino_svm dino_knn --batch 1 --zoom auto `
+  --output-name external_evaluation_eutr_100_roi_zoom
+```
+
+`Magnification sample: 1/30` indica el avance de esa búsqueda, no un
+entrenamiento. Si no hay ganancia suficiente, conserva la cuadrícula inicial.
+El aumento aleatorio de train no realiza esta búsqueda.
+
+Si aparece CUDA out of memory durante evaluación, selecciona solo DINO con
+`--models`. Si sigue ocurriendo, añade `--device cpu` al evaluador: mueve los
+extractores utilizados a CPU para esa ejecución, sin cambiar pesos ni resultados
+guardados de entrenamiento. Es más lento y requiere RAM suficiente.
+Un `--batch 1` por sí solo no limita la memoria de todas las máscaras YOLO.
+
+## 9. Resultados, independencia y reproducibilidad
+
+Dentro de `run_dir`:
+
+| Ruta | Contenido |
+|---|---|
+| `dataset/` | Imágenes/etiquetas preparadas, data.yaml, manifest.csv, config_snapshot.json e informes |
+| `verification/` | Informes de preparación/auditoría del experimento |
+| `yolo/weights/best.pt` | Checkpoint de segmentación seleccionado con val |
+| `yolo/results.csv` y `provenance.json` | Curvas de segmentación y vínculo con el dataset |
+| `features/vectors.csv` | Una fila por foto original, con especie y split |
+| `features/augmented.csv` | Solo vistas adicionales de train; existe si se activó el aumento |
+| `features/schema.json` | Dimensiones, columnas, parámetros y hashes de vectores/modelos/aumento |
+| `classifiers/validation_comparison.csv` | Train diagnóstico y validación de los nueve candidatos |
+| `classifiers/selection.json` | Nombre del candidato elegido, configuración y procedencia |
+| `classifiers/test_metrics.json` | Test del candidato seleccionado |
+| `classifiers/per_species_report.csv` | Informe de ese candidato; comprueba selection.json para saber cuál es |
+| `classifiers/per_genus_report.csv` | Género derivado de las especies predichas por ese candidato |
+| `genus_distance/<metric>/` | Modelo de centroides, metadatos, métricas y predicciones por split |
+| `analysis/` | PCA, distancias, similitudes y gráficas de balance |
+| `external_evaluation*/` | Resultados de cada condición externa, separados por candidato |
+
+La separación mantiene juntas las copias exactas mediante SHA-256. Se exige
+al menos un grupo distinto de cada especie por split y se busca cobertura
+anatómica reproducible. Esto no iguala el tamaño de todas las clases.
+Sin IDs de espécimen no se puede garantizar independencia entre fotos
+distintas de la misma pieza; una validación alta no demuestra generalización
+a otros dispositivos o condiciones.
+
+Las métricas principales de especie incluyen accuracy, balanced accuracy,
+F1 macro/ponderado, precision, recall y top-k. Distingue:
+género de la especie predicha, género por centroides y acierto restringido a
+géneros presentes en train. Una especie ausente no puede acertarse con un
+clasificador cerrado; un género ausente tampoco puede recuperarse por estos
+centroides. No compares porcentajes con denominadores diferentes.
+
+Para medir el efecto de los cambios, compara las mismas fotos con/sin recorte
+y modelos con/sin aumento. No selecciones parámetros o candidatos mirando el
+test externo final. Registra semilla, configuración, originales/vistas y hashes.
+Consulta también [docs/metodologia.md](docs/metodologia.md).
+
+`prepare` puede crear enlaces duros en lugar de copias. No edites las fotos
+originales después: los enlaces apuntan al mismo contenido. Los hashes se
+comprueban antes de entrenar o extraer.
+
+## 10. Predicción individual y pruebas
+
+Predicción de una imagen con el modelo seleccionado del YAML:
+
+```powershell
+python -m maderas predict --config config.local.yaml --image "ruta/a/imagen.jpg"
+```
+
+Para garantizar el mismo recorte de región útil del flujo externo, utiliza
+una imagen ya exportada por `prepare-external`: `predict` no ejecuta por sí
+solo ese paso de preparación.
+
+Pruebas automatizadas y comprobación opcional con modelos reales:
+
+```powershell
+python -m unittest discover -s tests -v
+
+# Puede descargar modelos si no están en caché.
+python tests/smoke_models.py
+```
+
+Estas pruebas verifican operaciones, procedencia y regresiones. No equivalen
+a medir la exactitud externa ni sustituyen un entrenamiento completo.
+
+## 11. Organización del código
+
+| Módulo | Responsabilidad |
+|---|---|
+| `common.py` | Configuración, validación, hashes y metadatos |
+| `prepare.py` | Limpieza COCO y preparación/recorte de fotos externas |
+| `splits.py` | Cuotas por especie, agrupación por hash y cobertura anatómica |
+| `segment.py` | Entrenamiento y comprobación del checkpoint YOLO |
+| `features.py` | Descriptores YOLO/DINO, vistas aumentadas y corrección de escala |
+| `classify.py` | Escalado, RF/SVM/KNN, selección y centroides de género |
+| `analyze.py` | PCA, distancias, similitudes y gráficas |
+| `predict.py` | Predicción individual |
+| `cli.py` | Comandos de las etapas |
+| `evaluate_external.py` | Evaluación con manifiesto o Excel |
+| `external_evaluation_app.py` | Visualización de resultados externos guardados |
+
+No se necesitan scripts auxiliares de generación de PDF o de verificación
+manual para ejecutar el pipeline.

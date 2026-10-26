@@ -162,7 +162,28 @@ def load_config(path):
         raise ValueError("genus_distance.enabled must be true or false.")
     if genus["metric"] not in ("cosine", "euclidean", "mahalanobis"):
         raise ValueError("genus_distance.metric must be cosine, euclidean or mahalanobis.")
+    rotation_angles(cfg)
+    rejection_settings(cfg)
     return cfg
+
+
+def rotation_angles(cfg):
+    angles = cfg.get("classifier", {}).get("rotation_angles", [0])
+    if not isinstance(angles, list) or not angles or len(set(angles)) != len(angles) or 0 not in angles or any(
+        type(angle) is not int or angle not in (0, 90, 180, 270) for angle in angles
+    ):
+        raise ValueError("classifier.rotation_angles must contain 0 and unique quarter-turn angles.")
+    return angles
+
+
+def rejection_settings(cfg):
+    settings = {"enabled": False, "target_known_acceptance": 0.95, **cfg.get("species_rejection", {})}
+    if type(settings["enabled"]) is not bool:
+        raise ValueError("species_rejection.enabled must be boolean.")
+    value = settings["target_known_acceptance"]
+    if type(value) not in (int, float) or not np.isfinite(value) or not 0 < value < 1:
+        raise ValueError("species_rejection.target_known_acceptance must be between 0 and 1.")
+    return settings
 
 
 def run_path(cfg, *parts):

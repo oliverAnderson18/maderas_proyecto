@@ -323,6 +323,21 @@ class Extractor:
                 images.append(ImageOps.exif_transpose(image).convert("RGB"))
         return yolo_vectors, self.dino_vectors(images, tiles=tiles)
 
+    def batch_rotated(self, paths, angle, tiles=None, include_yolo=True):
+        if angle == 0:
+            return self.batch(paths, tiles=tiles, include_yolo=include_yolo)
+        turns = {90: Image.Transpose.ROTATE_90, 180: Image.Transpose.ROTATE_180,
+                 270: Image.Transpose.ROTATE_270}
+        if angle not in turns:
+            raise ValueError("Rotation must be 0, 90, 180 or 270 degrees.")
+        images = []
+        for path in paths:
+            with Image.open(path) as opened:
+                images.append(ImageOps.exif_transpose(opened).convert("RGB").transpose(turns[angle]))
+        anatomy = (self.yolo_vectors(images) if include_yolo else
+                   np.zeros((len(paths), len(anatomy_columns(len(self.class_names)))), dtype=np.float32))
+        return anatomy, self.dino_vectors(images, tiles=tiles)
+
 
 def extract(cfg):
     frame = validate_prepared_files(cfg)

@@ -18,7 +18,7 @@ from sklearn.preprocessing import StandardScaler, normalize
 from sklearn.svm import SVC
 from sklearn.neighbors import KNeighborsClassifier
 
-from .common import file_hash, fresh_directory, read_json, run_path, write_json
+from .common import file_hash, fresh_directory, read_json, rejection_settings, run_path, write_json
 from .features import load_training_views, load_vectors
 
 
@@ -127,6 +127,82 @@ class GenusDistance(BaseEstimator):
 
     def predict(self, X):
         return self.predict_details(X).predicted_genus_distance.to_numpy()
+
+
+class SpeciesRejector(BaseEstimator):
+    """Train-only distance threshold for a closed-set species prediction."""
+
+    def __init__(self, target_known_acceptance=0.95):
+        self.target_known_acceptance = target_known_acceptance
+
+    def fit(self, X, y=None):
+        if X.empty or not X.split.eq("train").all():
+            raise ValueError("Species rejection must fit on training originals only.")
+        self.features_ = BlockFeatures("dino").fit(X)
+        vectors = self.features_.transform(X)
+        labels = X.species_id.astype(str).to_numpy()
+        self.classes_ = np.asarray(sorted(set(labels)))
+        self.centroids_ = np.stack([vectors[labels == label].mean(axis=0) for label in self.classes_])
+        counts = np.asarray([np.count_nonzero(labels == label) for label in self.classes_])
+        indices = np.searchsorted(self.classes_, labels)
+        eligible = counts[indices] > 1
+        if not eligible.any() or len(self.classes_) < 2:
+            raise ValueError("Rejection calibration needs two species and repeated train images.")
+        own = (self.centroids_[indices[eligible]] * counts[indices[eligible], None] - vectors[eligible])
+        own /= counts[indices[eligible], None] - 1
+        known_distances = 1 - np.sum(normalize(vectors[eligible]) * normalize(own), axis=1)
+        self.threshold_ = float(np.quantile(known_distances, self.target_known_acceptance, method="higher"))
+        all_distances = cosine_distances(vectors, self.centroids_)
+        all_distances[np.arange(len(vectors)), indices] = np.inf
+        unknown_distances = all_distances.min(axis=1)
+        self.calibration_ = {
+            "threshold": self.threshold_, "metric": "cosine", "target_known_acceptance": self.target_known_acceptance,
+            "known_calibration_images": int(eligible.sum()),
+            "species_with_one_train_image": int(np.count_nonzero(counts == 1)),
+            "leave_one_image_out_known_acceptance": float(np.mean(known_distances <= self.threshold_)),
+            "other_species_proxy_false_acceptance": float(np.mean(unknown_distances <= self.threshold_)),
+            "limitation": "Train photographs of one species may be the same physical specimen. Proxy unknowns are not an external calibration set."
+        }
+        return self
+
+    def predict_details(self, X):
+        distances = cosine_distances(self.features_.transform(X), self.centroids_)
+        nearest = distances.argmin(axis=1)
+        values = distances[np.arange(len(X)), nearest]
+        return pd.DataFrame({"species_rejection_distance": values,
+                             "species_rejection_accepted": values <= self.threshold_,
+                             "species_rejection_nearest_class": self.classes_[nearest]}, index=X.index)
+
+
+def train_species_rejection(cfg, frame=None, schema=None):
+    settings = rejection_settings(cfg)
+    if not settings["enabled"]:
+        raise ValueError("Set species_rejection.enabled: true before fitting a rejection threshold.")
+    if frame is None or schema is None:
+        frame, schema = load_vectors(cfg)
+    model = SpeciesRejector(settings["target_known_acceptance"]).fit(frame.loc[frame.split == "train"])
+    out = fresh_directory(run_path(cfg, "species_rejection"))
+    joblib.dump(model, out / "model.joblib")
+    write_json(out / "metadata.json", {**model.calibration_, "vectors_sha256": schema["vectors_sha256"],
+                                       "model_sha256": file_hash(out / "model.joblib")})
+    for split in ("val", "test"):
+        rows = frame.loc[frame.split == split]
+        detail = model.predict_details(rows)
+        write_json(out / f"{split}_coverage.json", {"n_images": len(rows),
+                    "known_species_acceptance": float(detail.species_rejection_accepted.mean())})
+    return model
+
+
+def load_species_rejector(cfg, schema):
+    if not rejection_settings(cfg)["enabled"]:
+        return None
+    out = run_path(cfg, "species_rejection")
+    metadata = read_json(out / "metadata.json")
+    if metadata["vectors_sha256"] != schema["vectors_sha256"] or metadata["model_sha256"] != file_hash(out / "model.joblib"):
+        raise ValueError("Species rejection model does not match the saved vectors.")
+    if metadata["target_known_acceptance"] != rejection_settings(cfg)["target_known_acceptance"]:
+        raise ValueError("Species rejection settings differ from the fitted threshold.")
+    return joblib.load(out / "model.joblib")
 
 
 def genus_distance_metrics(true_genera, detail, genera):
@@ -410,4 +486,6 @@ def train_classifiers(cfg):
     )
     if cfg.get("genus_distance", {}).get("enabled", False):
         train_genus(cfg)
+    if rejection_settings(cfg)["enabled"]:
+        train_species_rejection(cfg, frame, schema)
     return final

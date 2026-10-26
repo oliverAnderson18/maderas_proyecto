@@ -36,7 +36,7 @@ dino:
   tile_batch: 2  # Maximum DINO patches per forward pass
 classifier:
   select_representation: fusion  # fusion, yolo, dino or auto
-  rotation_angles: [0, 90, 180, 270]
+  rotation_angles: [0]  # Inference probability pooling; [0] leaves it disabled.
 
   rf_trees: 300
   rf_max_depth: 20
@@ -57,6 +57,10 @@ classifier:
 genus_distance:
   enabled: true
   metric: cosine  # cosine, euclidean or mahalanobis; DINO species centroids, fitted only on train
+
+species_rejection:
+  enabled: false
+  target_known_acceptance: 0.95
 
 augment:
   views_per_image: 0  # Additional TRAIN views. 0 preserves the previous pipeline.

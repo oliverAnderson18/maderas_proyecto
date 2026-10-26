@@ -226,9 +226,48 @@ vistas adicionales. Las vistas no son nuevos especímenes independientes.
 El aumento busca robustez frente a variaciones similares a las simuladas;
 no garantiza mejora externa ni reproduce otro plano anatómico de corte.
 
-`augment.rotation_angles` controla estos giros de entrenamiento.
-El campo antiguo `classifier.rotation_angles` no activa promediado de
-probabilidades por rotaciones durante la inferencia.
+`augment.rotation_angles` controla giros aleatorios de las vistas adicionales de
+train. `classifier.rotation_angles` controla las vistas de inferencia: `[0]`
+mantiene una sola vista; `[0, 90, 180, 270]` promedia las probabilidades de
+especie de las cuatro. Las imágenes rectangulares se giran sin recortar bordes.
+El género por centroides y el rechazo usan siempre el vector original (0°).
+Cambiar solo los ángulos de inferencia no requiere volver a entrenar, pero sí
+una evaluación nueva con otro `--output-name`.
+`evaluate_external.py` permite comparar `[0]` y cuatro vistas sobre los mismos
+modelos usando `--rotation-angles 0` o `--rotation-angles 0 90 180 270`.
+
+## Rechazo de especies desconocidas
+
+```yaml
+species_rejection:
+  enabled: true
+  target_known_acceptance: 0.95
+```
+
+`train-classifiers` ajusta un centroide DINO por especie utilizando únicamente
+las fotografías originales de train. Para cada foto de train de una especie con
+al menos dos fotos, calcula su distancia al centroide dejando esa foto fuera.
+El percentil indicado fija un umbral de distancia coseno. El informe
+`species_rejection/metadata.json` guarda el umbral, la aceptación aparente de
+conocidas y la tasa de falsa aceptación de clases simuladas como desconocidas.
+Estas cifras de calibración proceden de train y pueden ser optimistas si varias
+fotos son de la misma pieza. Una imagen alejada de todos los centroides recibe
+`final_species: null`, además de la predicción cerrada para el diagnóstico.
+La salida no demuestra que la especie sea desconocida: también puede deberse
+a otro dispositivo, escala o calidad de imagen.
+
+Para un experimento ya entrenado, se puede ajustar únicamente esta rama si el
+directorio `species_rejection/` todavía no existe:
+
+```powershell
+python -m maderas train-species-rejection --config config.local.yaml
+```
+
+La evaluación externa guarda cobertura, exactitud entre imágenes aceptadas,
+exactitud efectiva contando rechazos y falsas aceptaciones de especies ausentes.
+La rama de género sigue siendo independiente del rechazo de especie.
+En la evaluación externa, `--rejection on` y `--rejection off` permiten comparar
+el mismo clasificador y las mismas fotos con o sin el umbral guardado.
 
 ## 5. Probar test_images_EUTR_100 con recortes
 

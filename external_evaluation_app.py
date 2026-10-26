@@ -283,6 +283,13 @@ def main():
         st.markdown(
             f"**Saved direct prediction:** `{row.predicted_species}` — {row.predicted_species_name}"
         )
+        if "species_rejection_accepted" in detail and pd.notna(row.species_rejection_accepted):
+            if bool(row.species_rejection_accepted):
+                st.success("Species decision: accepted")
+            else:
+                st.warning("Species decision: inconclusive (unknown or unsuitable image)")
+            st.markdown(f"**Novelty distance:** {row.species_rejection_distance:.4f} "
+                        f"| **Acceptance threshold:** {row.species_rejection_threshold:.4f}")
         if bool(row.prediction_correct):
             st.success("Species: Correct")
         else:
@@ -338,6 +345,7 @@ def main():
             "true_species_rank", "true_species_probability", "species_supported",
         ]
         columns += [name for name in (
+            "species_rejection_accepted", "species_rejection_distance", "species_rejection_threshold", "final_species",
             "predicted_genus_distance", "genus_distance_correct", "genus_distance_supported",
             "genus_distance_metric", "genus_distance_value", "genus_distance_margin",
             "nearest_species_centroid", "genus_distance_top_1", "genus_distance_top_2", "genus_distance_top_3",

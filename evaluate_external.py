@@ -251,14 +251,18 @@ def find_numbered_images(images_dir, numbers):
     return [indexed[number] for number in numbers]
 
 
-def extract_external_vectors(config, schema, paths, batch_size, tiles=None, include_yolo=True, extractor=None):
+def extract_external_vectors(config, schema, paths, batch_size, tiles=None, include_yolo=True, extractor=None, angle=0):
     """Extract YOLO and DINOv2 vectors once for all classifier candidates."""
     from maderas.features import Extractor, anatomy_columns
 
     extractor = extractor or Extractor(config, load_yolo=include_yolo)
     yolo_parts, dino_parts = [], []
     for start in range(0, len(paths), batch_size):
-        yolo, dino = extractor.batch(paths[start:start + batch_size], tiles=tiles, include_yolo=include_yolo)
+        if angle == 0:
+            yolo, dino = extractor.batch(paths[start:start + batch_size], tiles=tiles, include_yolo=include_yolo)
+        else:
+            yolo, dino = extractor.batch_rotated(paths[start:start + batch_size], angle,
+                                                tiles=tiles, include_yolo=include_yolo)
         yolo_parts.append(yolo)
         dino_parts.append(dino)
         print(f"External vectors: {min(start + batch_size, len(paths))}/{len(paths)}", flush=True)
@@ -281,15 +285,17 @@ def saved_rankings(predictions):
     return pd.DataFrame(rows)
 
 
-def model_predictions(model, candidate, numbers, paths, vectors, top_k, species_names):
+def model_predictions(model, candidate, numbers, paths, vectors, top_k, species_names, rotated_vectors=None):
     """Represent one classifier's predictions in the same format as predict JSON files."""
     if hasattr(model.steps[-1][1], "n_jobs"):
         model.steps[-1][1].n_jobs = 1
     classes = np.asarray([normalize_species_id(value) for value in model.classes_])
     if top_k > len(classes):
         raise ValueError(f"Model {candidate} has only {len(classes)} classes; top-{top_k} is unavailable.")
-    direct = [normalize_species_id(value) for value in model.predict(vectors)]
-    probabilities = model.predict_proba(vectors)
+    views = rotated_vectors or [vectors]
+    probabilities = np.mean([model.predict_proba(view) for view in views], axis=0)
+    direct = ([normalize_species_id(value) for value in model.predict(vectors)] if len(views) == 1 else
+              classes[probabilities.argmax(axis=1)].tolist())
     ranking = np.argsort(-probabilities, axis=1, kind="stable")[:, :top_k]
     predictions = {}
     for row, (number, path) in enumerate(zip(numbers, paths)):
@@ -361,6 +367,12 @@ def evaluate(truth, predictions, trained_classes, top_k):
             "true_species_probability": probability_for(item.true_species_id, ranking),
             "predict_probability_mismatch": predicted != probability_top1,
             "evaluated_top_k": len(ranking),
+            "species_rejection_accepted": payload.get("species_rejection_accepted"),
+            "species_rejection_distance": payload.get("species_rejection_distance"),
+            "species_rejection_threshold": payload.get("species_rejection_threshold"),
+            "final_species": payload.get("final_species"),
+            "final_species_correct": payload.get("species_rejection_accepted") is True and predicted == item.true_species_id
+            if payload.get("species_rejection_accepted") is not None else None,
         })
     detail = pd.DataFrame(rows).sort_values("number").reset_index(drop=True)
     if detail.empty:
@@ -408,6 +420,18 @@ def build_summary(experiment, excel_path, sheet, truth, predictions, ignored, de
         "ignored_json_files": ignored,
         "note": "A missing true rank means that the true species was not present in the saved top-k list."
     }
+    if detail.species_rejection_accepted.notna().any():
+        accepted = detail.loc[detail.species_rejection_accepted.eq(True)]
+        summary.update({"species_rejection_threshold": float(detail.species_rejection_threshold.iloc[0]),
+                        "species_rejection_coverage": float(len(accepted) / len(detail)),
+                        "species_rejection_accepted_accuracy": float(accepted.prediction_correct.mean()) if len(accepted) else None,
+                        "species_rejection_effective_accuracy": float(detail.final_species_correct.mean()),
+                        "species_rejection_unknown_false_acceptance": float(
+                            detail.loc[~detail.species_supported, "species_rejection_accepted"].eq(True).mean())
+                        if (~detail.species_supported).any() else None,
+                        "species_rejection_known_coverage": float(
+                            detail.loc[detail.species_supported, "species_rejection_accepted"].eq(True).mean())
+                        if detail.species_supported.any() else None})
     if "predicted_genus_distance" in detail:
         from maderas.classify import genus_distance_metrics
         labelled = detail[detail.true_genus.ne("")]
@@ -441,6 +465,10 @@ def main():
     parser.add_argument("--device", help="Runtime device override: cpu, auto or a GPU index such as 0; saved experiment settings are unchanged")
     parser.add_argument("--config", type=Path, help="Optional YAML for genus_distance, magnification and runtime tile_batch settings")
     parser.add_argument("--zoom", help="External/training linear field-of-view ratio (e.g. 2), or auto; overrides magnification YAML")
+    parser.add_argument("--rotation-angles", nargs="+", type=int,
+                        help="Inference probability pooling angles; use 0 for baseline or 0 90 180 270 for four views")
+    parser.add_argument("--rejection", choices=("on", "off"),
+                        help="Enable or disable the fitted unknown-species rejection for this evaluation")
     parser.add_argument("--models", nargs="+", help="Saved candidates to evaluate, e.g. dino_rf dino_svm (DINO-only skips YOLO)")
     parser.add_argument("--output-name", help="Result directory name: external_evaluation or external_evaluation_<name>")
     args = parser.parse_args()
@@ -493,6 +521,8 @@ def main():
         if dino_signature(current["dino"]) != dino_signature(config["dino"]):
             parser.error("DINO settings differ from saved vectors; use --zoom for external correction, or a new experiment for dino.tiles")
         config["genus_distance"] = current["genus_distance"]
+        config["classifier"]["rotation_angles"] = current["classifier"].get("rotation_angles", [0])
+        config["species_rejection"] = current.get("species_rejection", {})
         config["magnification"] = current.get("magnification", {})
         config["dino"] = {**config["dino"], "tile_batch": current["dino"].get("tile_batch", current["dino"]["batch"])}
     if args.zoom is not None:
@@ -505,16 +535,24 @@ def main():
             except ValueError:
                 parser.error("--zoom must be a positive field-of-view ratio or auto")
         config["magnification"] = settings
-    from maderas.common import magnification_settings
+    if args.rotation_angles is not None:
+        config["classifier"]["rotation_angles"] = args.rotation_angles
+    if args.rejection is not None:
+        config["species_rejection"] = {**config.get("species_rejection", {}),
+                                       "enabled": args.rejection == "on"}
+    from maderas.common import magnification_settings, rejection_settings, rotation_angles
     try:
         settings = magnification_settings(config)
+        rotation_angles(config)
+        rejection_settings(config)
     except ValueError as error:
         parser.error(str(error))
     if args.device is not None:
         config["yolo"] = {**config["yolo"], "device": args.device}
         print(f"External extraction device: {args.device} (runtime override; experiment files unchanged)")
-    from maderas.classify import load_genus_model
+    from maderas.classify import load_genus_model, load_species_rejector
     genus_model = load_genus_model(config, schema)
+    rejector = load_species_rejector(config, schema)
     model_paths = sorted((experiment_dir / "classifiers").glob("*_*.joblib"))
     if args.models:
         available = {path.stem: path for path in model_paths}
@@ -528,7 +566,7 @@ def main():
     if config.get("data", {}).get("mode") == "dino" and include_yolo:
         parser.error("DINO-only experiments can evaluate only dino_* classifiers")
     from maderas.features import Extractor, resolve_magnification
-    extractor = Extractor(config, load_yolo=include_yolo) if settings["enabled"] else None
+    extractor = Extractor(config, load_yolo=include_yolo) if settings["enabled"] or len(rotation_angles(config)) > 1 else None
     magnification, diagnostics = resolve_magnification(config, extractor, paths)
     if settings["enabled"]:
         print(f"DINO magnification: {magnification['training_grid']}x{magnification['training_grid']} "
@@ -540,6 +578,14 @@ def main():
     species_names = load_species_names(config)
     vectors = extract_external_vectors(config, schema, paths, args.batch, tiles=magnification["grid"],
                                        include_yolo=include_yolo, extractor=extractor)
+    angles = rotation_angles(config)
+    rotated_vectors = [vectors]
+    for angle in angles:
+        if angle != 0:
+            rotated_vectors.append(extract_external_vectors(config, schema, paths, args.batch,
+                                   tiles=magnification["grid"], include_yolo=include_yolo,
+                                   extractor=extractor, angle=angle))
+    rejection_detail = rejector.predict_details(vectors).reset_index(drop=True) if rejector is not None else None
     genus_detail = None
     if genus_model is not None:
         genus_detail = genus_model.predict_details(vectors).reset_index(drop=True)
@@ -558,8 +604,16 @@ def main():
         candidate = model_path.stem
         model = joblib.load(model_path)
         predictions, trained_classes = model_predictions(
-            model, candidate, numbers, paths, vectors, args.top_k, species_names
+            model, candidate, numbers, paths, vectors, args.top_k, species_names, rotated_vectors
         )
+        if rejection_detail is not None:
+            for position, number in enumerate(numbers):
+                payload = predictions[number][1]
+                accepted = bool(rejection_detail.species_rejection_accepted.iloc[position])
+                payload.update(species_rejection_accepted=accepted,
+                               species_rejection_distance=float(rejection_detail.species_rejection_distance.iloc[position]),
+                               species_rejection_threshold=float(rejector.threshold_),
+                               final_species=payload["predicted_species"] if accepted else None)
         detail = evaluate(truth, predictions, trained_classes, args.top_k)
         if genus_detail is not None:
             detail = detail.merge(genus_detail, on="number", validate="one_to_one")
@@ -573,6 +627,9 @@ def main():
         summary["requested_inference_device"] = config["yolo"]["device"]
         summary["magnification"] = magnification
         summary["yolo_extracted"] = include_yolo
+        summary["rotation_angles"] = angles
+        if rejector is not None:
+            summary["species_rejection_calibration"] = rejector.calibration_
         summary["ground_truth_format"] = "prepared_manifest" if args.manifest else "xlsx"
         summary["truth_rows_before_exclusion"] = truth_rows_before_exclusion
         summary["requested_excluded_numbers"] = requested_excluded_numbers

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pandas as pd
 import numpy as np
 
-from evaluate_external import build_summary, evaluate, load_experiment_config, main, scientific_genus
+from evaluate_external import build_summary, evaluate, load_experiment_config, main, model_predictions, scientific_genus
 import json
 import importlib.util
 import shutil
@@ -14,6 +14,26 @@ import uuid
 
 
 class ExternalGenusEvaluationTests(unittest.TestCase):
+    def test_rotation_pooling_averages_species_probabilities(self):
+        class Model:
+            classes_ = np.array(["0001", "0002"])
+            steps = [("model", SimpleNamespace())]
+
+            def predict_proba(self, frame):
+                probability = frame["p"].to_numpy()
+                return np.column_stack((probability, 1 - probability))
+
+            def predict(self, frame):
+                return np.where(frame["p"].to_numpy() > .5, "0001", "0002")
+
+        first = pd.DataFrame({"p": [.8]})
+        second = pd.DataFrame({"p": [.1]})
+        predictions, _ = model_predictions(Model(), "dino_svm", [1], [Path("1.jpg")], first, 2,
+                                           {"0001": "A a", "0002": "B b"}, [first, second])
+        payload = predictions[1][1]
+        self.assertEqual(payload["predicted_species"], "0002")
+        self.assertAlmostEqual(payload["top_k"][0]["probability"], .55)
+
     @unittest.skipUnless(importlib.util.find_spec("streamlit"), "Streamlit demo dependency is optional")
     def test_zoom_viewer_uses_saved_rankings_without_loading_models(self):
         import external_evaluation_app as viewer

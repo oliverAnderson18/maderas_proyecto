@@ -22,3 +22,4 @@ config.local.yaml
 .DS_Store
 
 visualize_model_comparisons.py
+EDA_maderas_datasets.ipynb

@@ -22,12 +22,28 @@ import yaml
 from maderas.common import dino_signature, load_config, magnification_settings, read_json, file_hash, write_json, dataset_metadata
 from maderas.prepare import annotation_polygons, filtered_labels, polygon_area, prepare
 from maderas.splits import balanced_splits, quotas, species_quotas
-from maderas.classify import BlockFeatures, GenusDistance, load_genus_model, train_classifiers, train_genus
+from maderas.classify import BlockFeatures, GenusDistance, SpeciesRejector, load_genus_model, train_classifiers, train_genus
 from maderas.analyze import analyze
 from maderas.features import anatomy_vector, Extractor, resolve_magnification, tile_boxes, extract, load_vectors
 from maderas.xlsx import load_species_ids
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class SpeciesRejectionTests(unittest.TestCase):
+    def test_train_only_threshold_and_unknown_decision(self):
+        train = pd.DataFrame({"species_id": ["0001"] * 3 + ["0002"] * 3 + ["0003"] * 3,
+                              "split": ["train"] * 9,
+                              "dino_000": [3, 3.1, 2.9, -3, -3.1, -2.9, 0, .1, -.1],
+                              "dino_001": [0, .1, -.1, 0, .1, -.1, 3, 3.1, 2.9]})
+        model = SpeciesRejector(.95).fit(train)
+        self.assertEqual(model.calibration_["known_calibration_images"], 9)
+        self.assertLess(model.calibration_["other_species_proxy_false_acceptance"], 1)
+        detail = model.predict_details(pd.DataFrame({"dino_000": [3, 0], "dino_001": [0, -3]}))
+        self.assertTrue(bool(detail.species_rejection_accepted.iloc[0]))
+        self.assertFalse(bool(detail.species_rejection_accepted.iloc[1]))
+        with self.assertRaises(ValueError):
+            SpeciesRejector().fit(train.assign(split="val"))
 
 
 @contextmanager

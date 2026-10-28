@@ -17,6 +17,49 @@ from .segment import trained_weights
 STATS = ("count", "area_sum", "area_mean", "area_std", "area_max", "confidence_mean", "count_fraction")
 
 
+def straighten_image(image):
+    """Align dominant gradient orientation and remove empty corners, without labels."""
+    import cv2
+    side = min(image.size)
+    left, top = (image.width - side) // 2, (image.height - side) // 2
+    image = image.crop((left, top, left + side, top + side))
+    gray = np.asarray(image.convert("L").resize((512, 512)), dtype=np.float32)
+    gray = cv2.GaussianBlur(gray, (0, 0), 1.5)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1)
+    magnitude, theta = np.hypot(gx, gy), np.arctan2(gy, gx)
+    angle = np.arctan2((magnitude * np.sin(4 * theta)).sum(),
+                       (magnitude * np.cos(4 * theta)).sum()) / 4
+    rotated = image.rotate(float(np.degrees(angle)), resample=Image.Resampling.BICUBIC)
+    keep = max(1, int(side / (abs(np.cos(angle)) + abs(np.sin(angle)))))
+    offset = (side - keep) // 2
+    return rotated.crop((offset, offset, offset + keep, offset + keep))
+
+
+def degraded_validation(cfg, extractor, frame, columns):
+    """Fixed validation perturbations; these rows are never added to training."""
+    import json
+    from .wide_augment import wide_settings, wide_copy
+    settings = wide_settings(cfg)
+    if not settings or not settings['val_zooms']:
+        return None
+    rows, values = [], []
+    for position, source in frame.loc[frame.split.eq('val')].iterrows():
+        with Image.open(source.image_path) as opened:
+            original = ImageOps.exif_transpose(opened).convert('RGB')
+        for view, zoom in enumerate(settings['val_zooms']):
+            image, plan = wide_copy(original, cfg['seed'], int(position), view + 100000, settings, zoom)
+            dino = extractor.dino_vectors([image])[0]
+            anatomy = (np.empty(0) if cfg['data'].get('mode') == 'dino'
+                       else extractor.yolo_vectors([image])[0])
+            values.append(np.concatenate([anatomy, dino]))
+            rows.append({**source[['image_id', 'species_id', 'species_name']].to_dict(),
+                         'split': 'val', 'source_sha256': source.sha256, 'view': view,
+                         'augmentation': json.dumps(plan, sort_keys=True)})
+        print(f"Degraded validation: {len(rows)}", flush=True)
+    return pd.concat([pd.DataFrame(rows), pd.DataFrame(values, columns=columns)], axis=1)
+
+
 def augment_image(image, rng, settings):
     """Random view of an already assigned TRAIN source; no validation/test transformations."""
     import cv2
@@ -59,6 +102,10 @@ def augmented_vectors(cfg, extractor, frame, columns):
     """One averaged tile descriptor for each additional train view, with explicit lineage."""
     import json
     settings = augment_settings(cfg)
+    from .wide_augment import wide_settings, wide_plan, apply_wide
+    wide = wide_settings(cfg)
+    if wide:
+        settings = {**settings, 'views_per_image': wide['copies']}
     if not settings["views_per_image"]:
         return None
     records, descriptors = [], []
@@ -71,7 +118,12 @@ def augmented_vectors(cfg, extractor, frame, columns):
         for view in range(settings["views_per_image"]):
             key = f"{cfg['seed']}:{source.sha256}:{view}".encode()
             seed = int.from_bytes(hashlib.sha256(key).digest()[:8], "little")
-            image, description = augment_image(original, np.random.default_rng(seed), settings)
+            rng = np.random.default_rng(seed)
+            if wide:
+                description = wide_plan(rng, wide)
+                image = apply_wide(original, description, rng)
+            else:
+                image, description = augment_image(original, rng, settings)
             dino = extractor.dino_vectors([image])[0]
             if cfg.get("data", {}).get("mode") == "dino":
                 descriptors.append(dino)
@@ -90,6 +142,9 @@ def augmented_vectors(cfg, extractor, frame, columns):
 
 def load_training_views(cfg, frame, schema):
     """Verified training pool shared by classifiers, centroids and zoom references."""
+    from .wide_augment import wide_settings
+    if schema.get('wide_augment') != wide_settings(cfg):
+        raise ValueError('Wide augmentation changed; extract in a new experiment.')
     if "augment" in schema and augment_settings(cfg) != schema["augment"]:
         raise ValueError("Augmentation settings changed; use a new experiment and extract again.")
     if "augment" not in schema and augment_settings(cfg)["views_per_image"]:
@@ -281,6 +336,8 @@ class Extractor:
         grid = self.tiles if tiles is None else tiles
         vectors = []
         for image in images:
+            if self.cfg['dino'].get('straighten', False):
+                image = straighten_image(image)
             tile_boxes(*image.size, grid)
             pending, outputs = [], []
             with torch.inference_mode():
@@ -362,12 +419,16 @@ def extract(cfg):
     if not np.isfinite(values).all():
         raise ValueError("Vectors contain NaN/Inf.")
     augmented = augmented_vectors(cfg, extractor, frame, columns)
+    degraded = degraded_validation(cfg, extractor, frame, columns)
     out = fresh_directory(run_path(cfg, "features"))
     vectors = pd.concat([frame[["image_id", "file_name", "species_id", "species_name", "split"]].reset_index(drop=True),
                          pd.DataFrame(values, columns=columns)], axis=1)
     vectors.to_csv(out / "vectors.csv", index=False)
     if augmented is not None:
         augmented.to_csv(out / "augmented.csv", index=False)
+    if degraded is not None:
+        degraded.to_csv(out / 'degraded_validation.csv', index=False)
+    from .wide_augment import wide_settings
     write_json(out / "schema.json", {"columns": columns, "class_names": extractor.class_names,
                "yolo_dimensions": yolo.shape[1], "dino_dimensions": dino.shape[1],
                "fusion_dimensions": values.shape[1], "yolo_stats": list(STATS),
@@ -376,6 +437,8 @@ def extract(cfg):
                                    if extractor.tiles == 1 else f"RGB, {extractor.tiles}x{extractor.tiles} tiles; "
                                    "resize short side to size, center crop, ImageNet normalization, mean tile embeddings."),
                "dino_tiles": extractor.tiles,
+               "wide_augment": wide_settings(cfg),
+               "degraded_sha256": None if degraded is None else file_hash(out / 'degraded_validation.csv'),
                "manifest_sha256": dataset_metadata(cfg)["manifest_sha256"],
                "yolo_sha256": None if dino_only else file_hash(trained_weights(cfg)),
                "dino_sha256": model_hash(extractor.dino),

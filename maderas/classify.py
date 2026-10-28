@@ -18,7 +18,7 @@ from sklearn.preprocessing import StandardScaler, normalize
 from sklearn.svm import SVC
 from sklearn.neighbors import KNeighborsClassifier
 
-from .common import file_hash, fresh_directory, read_json, rejection_settings, run_path, write_json
+from .common import file_hash, fresh_directory, manifest, read_json, rejection_settings, run_path, write_json
 from .features import load_training_views, load_vectors
 
 
@@ -350,6 +350,20 @@ def train_classifiers(cfg):
     train = frame.loc[masks["train"]]
     augmented_train = load_training_views(cfg, frame, schema)
     val = frame.loc[masks["val"]]
+    degraded = None
+    if schema.get('degraded_sha256'):
+        path = run_path(cfg, 'features', 'degraded_validation.csv')
+        from .common import file_hash
+        if file_hash(path) != schema['degraded_sha256']:
+            raise ValueError('Degraded validation vectors were modified.')
+        degraded = pd.read_csv(path, dtype={'species_id': str, 'image_id': str, 'source_sha256': str})
+        sources = manifest(cfg).loc[lambda x: x.split.eq('val')].set_index('image_id')
+        if not degraded.split.eq('val').all() or not degraded.image_id.isin(sources.index).all():
+            raise ValueError('Degraded validation contains non-validation sources.')
+        for key in ('species_id', 'sha256'):
+            column = 'source_sha256' if key == 'sha256' else key
+            if not degraded[column].eq(degraded.image_id.map(sources[key])).all():
+                raise ValueError('Degraded validation lineage mismatch.')
     test = frame.loc[masks["test"]]
     species_names = species_name_mapping(frame)
     species = sorted(train.species_id.unique())
@@ -401,6 +415,12 @@ def train_classifiers(cfg):
             prediction = pipeline.predict(val)
             probabilities = pipeline.predict_proba(val)
             score = metrics(val.species_id, prediction, probabilities, pipeline.classes_, species_names)
+            degraded_f1 = None
+            if degraded is not None:
+                degraded_score = metrics(degraded.species_id, pipeline.predict(degraded),
+                                         pipeline.predict_proba(degraded), pipeline.classes_, species_names)
+                degraded_f1 = degraded_score['f1_macro']
+            selection_score = score['f1_macro'] if degraded_f1 is None else (score['f1_macro'] + degraded_f1) / 2
             train_diagnostics = {
                 "train_accuracy": train_score["accuracy"],
                 "train_f1_macro": train_score["f1_macro"],
@@ -410,7 +430,8 @@ def train_classifiers(cfg):
             results.append({
                 "candidate": name, "representation": representation, "family": family,
                 "fit_vectors": len(fit_rows), "original_train_images": len(train),
-                **train_diagnostics, **score,
+                **train_diagnostics, **score, 'degraded_f1_macro': degraded_f1,
+                'selection_score': selection_score,
             })
             models[name] = pipeline
             joblib.dump(pipeline, out / f"{name}.joblib")
@@ -420,7 +441,7 @@ def train_classifiers(cfg):
                 f"VALIDATION: species accuracy={score['accuracy']:.3f}, "
                 f"genus accuracy={score['genus_accuracy']:.3f}, species F1 macro={score['f1_macro']:.3f}"
             )
-    comparison = pd.DataFrame(results).sort_values(["f1_macro", "accuracy", "candidate"], ascending=[False, False, True])
+    comparison = pd.DataFrame(results).sort_values(["selection_score", "accuracy", "candidate"], ascending=[False, False, True])
     comparison.to_csv(out / "validation_comparison.csv", index=False)
     representation = settings.get("select_representation", "fusion")
     if representation not in ("fusion", "yolo", "dino", "auto"):
@@ -433,7 +454,7 @@ def train_classifiers(cfg):
     prediction = best.predict(test)
     probabilities = best.predict_proba(test)
     final = metrics(test.species_id, prediction, probabilities, best.classes_, species_names)
-    final.update({"selected_candidate": chosen, "selection_metric": "validation.f1_macro",
+    final.update({"selected_candidate": chosen, "selection_metric": "mean(original_val_f1_macro, degraded_val_f1_macro)" if degraded is not None else "validation.f1_macro",
                   "fit_split": "train", "evaluation_split": "test", "vectors_sha256": schema["vectors_sha256"],
                   "augmented_sha256": schema.get("augmented_sha256"),
                   "limitation": "No specimen IDs; independence between photos of the same piece is not guaranteed.",

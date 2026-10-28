@@ -1,7 +1,8 @@
 # The relative routs are resolved from the directory of THIS file.
 seed: 42
-run_dir: artifacts/experiment_eutr_001 # Change the name for every experiment done.
+run_dir: artifacts/experiment_wide_frozen
 data:
+  mode: coco
   raw_dir: data/raw_selected
   coco_file: instances_selected.json
   images_dir: images
@@ -32,11 +33,13 @@ dino:
   model: dinov2_vits14
   image_size: 224
   batch: 8
-  tiles: 1  # Training grid per side; changing this requires new vectors/classifiers/centroids
+  tiles: 4  # Grid per side: 4 means 16 tiles. Average embeddings into one vector per image.
+  straighten: true  # Align dominant orientation and crop empty corners on ALL DINO inputs, including train.
+  # Set straighten to false to disable alignment. Changing tiles or straighten requires new vectors/models.
+  # DINO weights stay frozen. Inference rotation pooling defaults to a single original view.
   tile_batch: 2  # Maximum DINO patches per forward pass
 classifier:
-  select_representation: fusion  # fusion, yolo, dino or auto
-  rotation_angles: [0]  # Inference probability pooling; [0] leaves it disabled.
+  select_representation: dino  # Select the best DINO classifier using original + degraded validation.
 
   rf_trees: 300
   rf_max_depth: 20
@@ -44,7 +47,7 @@ classifier:
   rf_max_features: sqrt
   rf_class_weight: balanced_subsample
 
-  svm_c: 1 # penalizes train errors
+  svm_c: 10.0  # Error penalty: larger C means weaker regularization and a tighter decision boundary.
   svm_kernel: rbf # or linear
   svm_gamma: scale 
   svm_class_weigth: balanced
@@ -62,15 +65,6 @@ species_rejection:
   enabled: false
   target_known_acceptance: 0.95
 
-augment:
-  views_per_image: 0  # Additional TRAIN views. 0 preserves the previous pipeline.
-  rotation_angles: [0, 90, 180, 270]
-  flip_types: [none, horizontal, vertical, both]
-  scale: [0.7, 1.0]
-  color: 0.5
-  clahe_probability: 0.5
-  clahe_clip_limit: 2.0
-  clahe_tile_grid: 8
 
 external_preprocess:
   crop_wood: true  # Applied only by the explicit prepare-external command.
@@ -81,12 +75,47 @@ external_preprocess:
   review_fraction: 0.6
 
 magnification:
-  enabled: false  # External correction only; --zoom also enables it for one evaluation
-  mode: manual  # manual or auto (unsupervised batch adaptation, not physical calibration)
-  zoom: 1.0  # External/training LINEAR field-of-view ratio; 2 means twice the width
-  grids: [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16]
-  sample_size: 30
-  min_gain: 0.05  # Required relative median cosine-distance improvement over the training grid
+  enabled: false  # Optional external scale correction; disabled.
 
 analysis:
   split: test
+
+wide_augment:
+  # Generate reproducible synthetic views from TRAIN sources only; these are not new physical specimens.
+  # Positive copies replaces the legacy augment pipeline. With copies=0 and no augment block, views are disabled.
+  # VAL views are separate: never fitted, only used to select candidates by mean original/degraded macro F1.
+  # TEST images are never used to generate training views or select the winning classifier.
+  # Ranges [min, max] are sampled per view. [x, x] fixes a value; neutral values are explained below.
+  copies: 32  # Additional views per TRAIN image; original retained.
+  val_zooms: [0.67, 1.5, 2.5]  # One degraded VAL view per ratio, using fixed seeds. [] disables degraded VAL.
+  zoom: [0.5, 3.0]  # Field-of-view ratio; >1 uses reflected borders, not new tissue.
+  # Zoom <1 enlarges structures; >1 makes them smaller. [1, 1] disables scale variation.
+  # Wide views are rendered at 896x896 pixels (16 tiles of 224 pixels with the current grid).
+  rotate: true  # Random angle in [0, 360); false disables training rotations.
+  flip: true  # Allow horizontal mirroring with probability 0.5. false disables it.
+  shear: 0.08  # Maximum shear and log-aspect variation. 0 disables both geometric distortions.
+
+  # Lighting is applied after geometry and before optics. Probability 0 disables this whole family.
+  light_probability: 0.9
+  gain: [0.6, 1.5]  # Multiply intensities: <1 darker, >1 brighter; approximate exposure. Neutral: [1, 1].
+  gamma: [0.4, 2.2]  # Nonlinear tone curve x**gamma: <1 brightens midtones, >1 darkens. Neutral: [1, 1].
+  gamma_channel: 0.15  # Extra multiplicative gamma variation per RGB channel. 0 disables channel variation.
+  offset: [-30, 20]  # Add intensity units on the 0-255 scale. Neutral: [0, 0].
+  contrast: [0.6, 1.3]  # Scale differences from mean brightness. Neutral: [1, 1].
+  white_balance: 0.25  # Red/blue gains sampled within 1 +/- this value. 0 disables color cast changes.
+  saturation: [0.0, 1.3]  # 0=grayscale, 1=original chroma, >1=stronger color. Neutral: [1, 1].
+  vignetting: [0.0, 0.5]  # Radial darkening toward corners. [0, 0] disables it.
+  gradient: [0.0, 0.25]  # Uneven illumination across the image. [0, 0] disables it.
+
+  # Simulate capture quality. Probability 0 disables this whole family; no original files are overwritten.
+  optics_probability: 0.9
+  blur_sigma: [0.0, 2.5]  # Gaussian blur sigma in output pixels. Larger=smoother; [0, 0] disables blur.
+  resolution: [0.3, 1.0]  # Downsample then resize back; 0.3 retains 30% of side resolution, not field of view.
+  resolution_probability: 0.4  # Chance of resolution loss within an optics-enabled view. 0 disables it.
+  sharpen: [0.3, 1.5]  # Unsharp-mask strength: enhances edges but cannot recover lost detail.
+  sharpen_probability: 0.25  # Chance of edge enhancement within an optics-enabled view. 0 disables it.
+  noise_sigma: [0.0, 6.0]  # Gaussian noise amplitude in 0-255 intensity units. Neutral: [0, 0].
+  shot_noise: [0.0, 0.6]  # Extra signal-dependent noise proportional to sqrt(intensity). Neutral: [0, 0].
+  jpeg_quality: [30, 95]  # JPEG quality: lower values introduce stronger compression artifacts (valid: 1-100).
+  jpeg_probability: 0.7  # Chance of in-memory JPEG compression within an optics-enabled view. 0 disables it.
+

@@ -23,3 +23,10 @@ config.local.yaml
 
 visualize_model_comparisons.py
 EDA_maderas_datasets.ipynb
+
+# Local rejection diagnostics (script and generated reports).
+/diagnose_rejection_signals.py
+/rejection_signal_diagnostics/
+
+# Local descriptor visualization tool.
+/visualize_descriptor_local.py

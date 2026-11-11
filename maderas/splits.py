@@ -8,6 +8,73 @@ import pandas as pd
 SPLITS = ("train", "val", "test")
 
 
+def genus_splits(frame, fractions, seed, *, strategy="three_way", scope="min_three"):
+    """Split whole catalog specimens; singletons are train-only in all-genera mode."""
+    if strategy not in ("three_way", "train_test"):
+        raise ValueError("split.genus_strategy must be three_way or train_test.")
+    if scope not in ("min_three", "all"):
+        raise ValueError("split.genus_scope must be min_three or all.")
+    frame = frame.copy()
+    frame["genus"] = frame.species_name.str.strip().str.split().str[0]
+    if frame.genus.isna().any() or frame.genus.str.fullmatch(r"[A-Z][a-z]+").eq(False).any():
+        raise ValueError("Missing or invalid genus in species_map.")
+    frame["specimen_id"] = frame.species_id.astype(str)
+    if frame.groupby("specimen_id").genus.nunique().max() != 1:
+        raise ValueError("A specimen has multiple genera.")
+    if frame.groupby("sha256").specimen_id.nunique().max() != 1:
+        raise ValueError("Identical files have different specimen IDs; resolve the specimen metadata first.")
+    counts = frame.groupby("genus").specimen_id.nunique()
+    minimum = 3 if scope == "min_three" else 1
+    excluded = frame.loc[frame.genus.map(counts).lt(minimum)].copy()
+    frame = frame.loc[frame.genus.map(counts).ge(minimum)].reset_index(drop=True)
+    if frame.genus.nunique() < 2:
+        raise ValueError("Genus mode needs at least two eligible genera.")
+    rng = np.random.default_rng(seed)
+    frame["split"] = ""
+    # Quotas count physical specimens, never photographs or synthetic views.
+    for genus, rows in frame.groupby("genus", sort=True):
+        specimens = rng.permutation(sorted(rows.specimen_id.unique()))
+        if strategy == "train_test":
+            # Closest feasible 2:1 ratio. A one-specimen genus cannot have an
+            # independent test specimen, so it contributes to training only.
+            test_size = min(len(specimens) - 1, max(1, int(np.rint(len(specimens) / 3))))
+            frame.loc[frame.specimen_id.isin(specimens[:len(specimens) - test_size]), "split"] = "train"
+            if test_size:
+                frame.loc[frame.specimen_id.isin(specimens[-test_size:]), "split"] = "test"
+        else:
+            sizes = quotas(len(specimens), fractions)
+            for name, ids in zip(SPLITS, np.split(specimens, np.cumsum(sizes)[:-1])):
+                frame.loc[frame.specimen_id.isin(ids), "split"] = name
+    validate_genus_splits(frame, strategy=strategy, scope=scope)
+    return frame, excluded
+
+
+def validate_genus_splits(frame, *, strategy="three_way", scope="min_three"):
+    """Fail closed when a stale or photo-level split reaches genus training."""
+    expected = set(SPLITS if strategy == "three_way" else ("train", "test"))
+    if frame.empty or set(frame.split) != expected:
+        raise ValueError(f"Genus {strategy} training requires exactly {sorted(expected)} splits.")
+    if frame.groupby("specimen_id").split.nunique().max() != 1:
+        raise ValueError("Specimen leakage across splits.")
+    if frame.groupby("sha256").split.nunique().max() != 1:
+        raise ValueError("Duplicate leakage across splits.")
+    catalogs = [set(frame.loc[frame.split.eq(name), "genus"]) for name in (SPLITS if strategy == "three_way" else ("train", "test"))]
+    if strategy == "three_way" and not catalogs[0] == catalogs[1] == catalogs[2]:
+        raise ValueError("Every trained genus must occur in every split.")
+    if strategy == "train_test" and (not catalogs[1].issubset(catalogs[0]) or
+                                     (scope == "min_three" and catalogs[0] != catalogs[1])):
+        raise ValueError("Test contains a genus absent from training, or an eligible genus is missing from test.")
+    if strategy == "train_test":
+        for genus, rows in frame.groupby("genus"):
+            n = rows.specimen_id.nunique()
+            if scope == "min_three" and n < 3:
+                raise ValueError(f"Genus {genus} has fewer than three specimens.")
+            expected_test = min(n - 1, max(1, int(np.rint(n / 3))))
+            actual_test = rows.loc[rows.split.eq("test"), "specimen_id"].nunique()
+            if actual_test != expected_test:
+                raise ValueError(f"Genus {genus} has {actual_test} test specimens; expected {expected_test} for the 2:1 split.")
+
+
 def quotas(n, fractions, minimum=1):
     """
     At least one independent group per species and split. It works with one species.

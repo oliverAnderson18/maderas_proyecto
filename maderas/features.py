@@ -41,7 +41,7 @@ def degraded_validation(cfg, extractor, frame, columns):
     import json
     from .wide_augment import wide_settings, wide_copy
     settings = wide_settings(cfg)
-    if not settings or not settings['val_zooms']:
+    if not settings or not settings['val_zooms'] or not frame.split.eq('val').any():
         return None
     rows, values = [], []
     for position, source in frame.loc[frame.split.eq('val')].iterrows():

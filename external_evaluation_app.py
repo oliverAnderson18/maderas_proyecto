@@ -83,6 +83,8 @@ def load_evaluation(experiment, candidate, evaluation="external_evaluation", rev
         },
     )
     summary = json.loads((directory / "summary.json").read_text(encoding="utf-8-sig"))
+    if summary.get("target") == "genus":
+        return detail, summary
     for column in ("true_species_id", "predicted_species", "probability_top1_species"):
         detail[column] = detail[column].map(normalize_species_id)
     if "predicted_species_name" not in detail:
@@ -191,10 +193,106 @@ def percentage(value):
     return f"{float(value):.1%}"
 
 
+def show_genus_evaluation(detail, summary, directory):
+    """Use saved predictions only: opening the viewer never runs extraction again."""
+    st.subheader("Clasificación directa por género")
+    st.caption("Especie y código identifican el origen; las clases del modelo son géneros.")
+    cols = st.columns(4)
+    cols[0].metric("Exactitud (géneros conocidos)", percentage(summary["accuracy"]))
+    cols[1].metric("F1 macro", percentage(summary["f1_macro"]))
+    cols[2].metric("Imágenes evaluables", summary["supported_images"])
+    cols[3].metric("Fuera del catálogo", summary["unknown_genus_images"])
+    if summary.get("rejection_enabled"):
+        rejection = st.columns(3)
+        rejection[0].metric("Acierto con 'No conocido'", percentage(summary.get("open_set_accuracy")))
+        rejection[1].metric("Conocidos aceptados", percentage(summary.get("known_coverage")))
+        rejection[2].metric("Desconocidos rechazados", percentage(summary.get("unknown_rejection_rate")))
+        if 'known_correct_retention' in summary:
+            utility = st.columns(3)
+            utility[0].metric('Aciertos conocidos conservados', percentage(summary.get('known_correct_retention')))
+            utility[1].metric('Conocidos identificados y aceptados', percentage(summary.get('known_correct_accepted_fraction')))
+            utility[2].metric('Puntuación abierta equilibrada', percentage(summary.get('balanced_open_set_score')))
+            st.caption('La retención usa como denominador los aciertos antes del rechazo. '
+                       'La puntuación equilibrada da igual peso a conocidos y desconocidos; '
+                       'solo se calcula cuando ambos están presentes.')
+        st.caption(f"Umbral de distancia coseno: {summary['genus_rejection_threshold']:.4f}. "
+                   "Calibrado dejando fuera muestras físicas del entrenamiento; no garantiza detectar todos los géneros nuevos.")
+        calibration = summary.get('genus_rejection_calibration', {})
+        if calibration.get('method') in ('local_photos_specimen_LOSO_and_genus_LOGO_proxy', 'candidate_local_support_LOSO_LOGO'):
+            gap = calibration.get('margin_threshold', -2)
+            st.caption(f"Apoyo local: hasta {calibration['neighbors']} fotos por muestra. "
+                       + ('Condición de separación desactivada por calibración.' if gap <= -2 else
+                          f"Margen mínimo frente al competidor: {gap:.4f}."))
+            if calibration.get('candidate'):
+                st.caption(f"Rechazo calibrado específicamente para {calibration['candidate']} "
+                           "con predicciones de piezas/géneros excluidos del entrenamiento.")
+    else:
+        st.info("Sin rechazo automático de géneros desconocidos. Una confianza alta no garantiza que el género esté en el catálogo.")
+    if summary.get("split"):
+        st.caption(f"Partición: {summary['split']}. Muestras completas separadas por código de catálogo.")
+    if summary.get("specimen_balanced_accuracy") is not None:
+        st.metric("Exactitud media por muestra", percentage(summary["specimen_balanced_accuracy"]))
+    filters = ["Todas", "Aciertos", "Errores conocidos", "Género fuera del catálogo"]
+    if summary.get("rejection_enabled"):
+        filters += ["Rechazadas", "Desconocidas aceptadas"]
+    choice = st.sidebar.selectbox("Filtro", filters)
+    filtered = detail
+    if choice == "Aciertos":
+        filtered = detail.loc[detail.genus_correct]
+    elif choice == "Errores conocidos":
+        filtered = detail.loc[detail.genus_supported & ~detail.genus_correct]
+    elif choice == "Género fuera del catálogo":
+        filtered = detail.loc[~detail.genus_supported]
+    elif choice == "Rechazadas":
+        filtered = detail.loc[~detail.genus_accepted]
+    elif choice == "Desconocidas aceptadas":
+        filtered = detail.loc[~detail.genus_supported & detail.genus_accepted]
+    if len(filtered):
+        index = st.sidebar.selectbox("Imagen", filtered.index,
+            format_func=lambda i: f"{Path(str(detail.loc[i, 'image_path'])).name} | {detail.loc[i, 'true_genus']}")
+        row = detail.loc[index]
+        left, right = st.columns(2)
+        with left:
+            path = Path(row.image_path)
+            if path.is_file():
+                st.image(str(path), use_container_width=True)
+            st.write(f"Género real: {row.true_genus} | Predicho sin rechazo: {row.predicted_genus}")
+            if summary.get("rejection_enabled"):
+                st.write(f"**Salida final: {row.final_genus}** | Distancia: {row.genus_rejection_distance:.4f} "
+                         f"| Umbral: {row.genus_rejection_threshold:.4f}")
+                if 'genus_rejection_margin' in row.index:
+                    reasons = {'accepted': 'Aceptada', 'far_from_predicted_genus': 'Lejana al género propuesto',
+                               'ambiguous_local_support': 'Apoyo local ambiguo'}
+                    st.write(f"Competidor local: {row.genus_rejection_competitor} | "
+                             f"Margen: {row.genus_rejection_margin:.4f} | "
+                             f"Motivo: {reasons.get(row.genus_rejection_reason, row.genus_rejection_reason)}")
+            st.write(f"Especie de origen: {row.species_name}")
+            if not row.genus_supported:
+                st.warning("El género real no forma parte de las clases entrenadas.")
+            elif row.genus_correct:
+                st.success("Género correcto")
+            else:
+                st.error("Género incorrecto")
+        with right:
+            ranking = pd.DataFrame([{"Género": row[f"top_{k}_genus"], "Confianza": row[f"top_{k}_probability"]}
+                for k in range(1, 6) if f"top_{k}_genus" in detail])
+            st.bar_chart(ranking.set_index("Género"), horizontal=True)
+            st.dataframe(ranking, hide_index=True)
+    matrix = pd.read_csv(directory / "confusion_matrix.csv", index_col=0)
+    st.subheader("Matriz de confusión: filas reales, columnas predichas")
+    st.dataframe(matrix.style.background_gradient(cmap="Blues"), use_container_width=True)
+    open_matrix_path = directory / "open_set_confusion_matrix.csv"
+    if summary.get("rejection_enabled") and open_matrix_path.is_file():
+        st.subheader("Matriz con rechazo: 'No conocido' como clase adicional")
+        st.dataframe(pd.read_csv(open_matrix_path, index_col=0), use_container_width=True)
+    st.subheader("Resultados individuales")
+    st.dataframe(filtered, hide_index=True, use_container_width=True)
+    st.download_button("Descargar resultados CSV", detail.to_csv(index=False), file_name="genus_predictions.csv")
+
+
 def main():
     st.set_page_config(page_title="External model evaluation", page_icon="🌳", layout="wide")
     st.title("External model evaluation")
-    st.caption("Inspect species predictions first, with genus agreement as a secondary result.")
 
     defaults = command_line_defaults()
     experiments = available_experiments()
@@ -216,6 +314,9 @@ def main():
     directory = ARTIFACTS / experiment / evaluation / candidate
     revision = tuple((directory / name).stat().st_mtime_ns for name in ("external_predictions.csv", "summary.json"))
     detail, summary = load_evaluation(experiment, candidate, evaluation, revision)
+    if summary.get("target") == "genus":
+        show_genus_evaluation(detail, summary, directory)
+        return
     magnification = summary.get("magnification", {})
     if magnification.get("enabled"):
         base, grid = magnification["training_grid"], magnification["grid"]

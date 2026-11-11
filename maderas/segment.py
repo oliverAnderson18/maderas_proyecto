@@ -40,9 +40,11 @@ def train_yolo(cfg, resume=False):
     best = out / "weights" / "best.pt"
     if not best.is_file():
         raise FileNotFoundError(f"Training did not produce {best}")
+    internal_val = bool(data_meta.get("yolo_val.txt_sha256"))
     write_json(out / "provenance.json", {"best_weights": str(best), "sha256": file_hash(best),
                "manifest_sha256": data_meta["manifest_sha256"], "settings": settings,
-               "selection": "Checkpoint chosen by Ultralytics validation; test does not intervene."})
+               "selection": ("Checkpoint chosen on specimen-separated YOLO validation within the outer training split; test does not intervene."
+                             if internal_val else "Checkpoint chosen by Ultralytics validation; test does not intervene.")})
     print(f"Segmentation model: {best}")
 
 

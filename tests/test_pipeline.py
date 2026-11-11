@@ -81,6 +81,9 @@ def fixture(directory):
                                        "segmentation": [[16, 16, 48, 16, 48, 48, 16, 48]]})
     write_json(raw / "instances_selected.json", coco)
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    cfg["classifier"]["target"] = "species"  # Legacy pipeline fixture, independent of user defaults.
+    cfg["data"]["mode"] = "coco"
+    cfg["wide_augment"] = {"copies": 0}  # These fixtures test legacy augmentation separately.
     cfg["run_dir"] = str(directory / "run")
     cfg["data"]["raw_dir"] = str(raw)
     cfg["data"]["species_map"] = None
@@ -730,6 +733,8 @@ class DinoOnlyTests(unittest.TestCase):
                     image[:, :, species] = 140 + index
                     Image.fromarray(image).save(raw / f"{species + 1:04d}-{index + 1}.png")
             cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+            cfg["classifier"]["target"] = "species"
+            cfg["wide_augment"] = {"copies": 0}
             cfg["data"].update(mode="dino", raw_dir=str(raw), species_map=str(species_map),
                                eutr_species_xlsx=None)
             cfg["run_dir"] = str(directory / "experiment")

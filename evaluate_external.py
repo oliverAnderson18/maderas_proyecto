@@ -230,6 +230,9 @@ def load_experiment_config(experiment_dir):
     genus_config = experiment_dir / "genus_distance" / "config.json"
     if genus_config.is_file():
         config["genus_distance"] = json.loads(genus_config.read_text(encoding="utf-8-sig"))
+    genus_rejection = experiment_dir / "genus_rejection" / "metadata.json"
+    if genus_rejection.is_file():
+        config["genus_rejection"] = json.loads(genus_rejection.read_text(encoding="utf-8-sig"))["settings"]
     return config, schema
 
 
@@ -468,7 +471,7 @@ def main():
     parser.add_argument("--rotation-angles", nargs="+", type=int,
                         help="Inference probability pooling angles; use 0 for baseline or 0 90 180 270 for four views")
     parser.add_argument("--rejection", choices=("on", "off"),
-                        help="Enable or disable the fitted unknown-species rejection for this evaluation")
+                        help="Enable or disable the fitted unknown-species/genus rejection for this evaluation")
     parser.add_argument("--models", nargs="+", help="Saved candidates to evaluate, e.g. dino_rf dino_svm (DINO-only skips YOLO)")
     parser.add_argument("--output-name", help="Result directory name: external_evaluation or external_evaluation_<name>")
     args = parser.parse_args()
@@ -523,6 +526,7 @@ def main():
         config["genus_distance"] = current["genus_distance"]
         config["classifier"]["rotation_angles"] = current["classifier"].get("rotation_angles", [0])
         config["species_rejection"] = current.get("species_rejection", {})
+        config["genus_rejection"] = current.get("genus_rejection", {})
         config["magnification"] = current.get("magnification", {})
         config["dino"] = {**config["dino"], "tile_batch": current["dino"].get("tile_batch", current["dino"]["batch"])}
     if args.zoom is not None:
@@ -538,19 +542,24 @@ def main():
     if args.rotation_angles is not None:
         config["classifier"]["rotation_angles"] = args.rotation_angles
     if args.rejection is not None:
-        config["species_rejection"] = {**config.get("species_rejection", {}),
-                                       "enabled": args.rejection == "on"}
-    from maderas.common import magnification_settings, rejection_settings, rotation_angles
+        key = "genus_rejection" if selection.get("target") == "genus" else "species_rejection"
+        config[key] = {**config.get(key, {}), "enabled": args.rejection == "on"}
+    from maderas.common import genus_rejection_settings, magnification_settings, rejection_settings, rotation_angles
     try:
         settings = magnification_settings(config)
         rotation_angles(config)
         rejection_settings(config)
+        genus_rejection_settings(config)
     except ValueError as error:
         parser.error(str(error))
     if args.device is not None:
         config["yolo"] = {**config["yolo"], "device": args.device}
         print(f"External extraction device: {args.device} (runtime override; experiment files unchanged)")
     from maderas.classify import load_genus_model, load_species_rejector
+    if selection.get("target") == "genus" and (
+        config.get("genus_distance", {}).get("enabled") or config.get("species_rejection", {}).get("enabled")
+    ):
+        parser.error("Direct genus classifiers cannot use species centroids or the old species rejection threshold.")
     genus_model = load_genus_model(config, schema)
     rejector = load_species_rejector(config, schema)
     model_paths = sorted((experiment_dir / "classifiers").glob("*_*.joblib"))
@@ -598,6 +607,30 @@ def main():
         json.dumps(magnification, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     diagnostics.reindex(columns=["file", "grid", "zoom", "distance"]).to_csv(
         output_dir / "magnification_search.csv", index=False)
+
+    if selection.get("target") == "genus":
+        from maderas.classify import genus_results, load_genus_rejector, save_genus_results
+        evaluation_frame = vectors.copy()
+        evaluation_frame["image_id"] = [str(n) for n in numbers]
+        evaluation_frame["image_path"] = [str(p) for p in paths]
+        evaluation_frame["species_id"] = truth.true_species_id.to_numpy()
+        evaluation_frame["species_name"] = truth.true_species_name.to_numpy()
+        evaluation_frame["genus"] = evaluation_frame.species_name.map(scientific_genus)
+        if evaluation_frame.genus.eq("").any():
+            raise ValueError("Genus evaluation requires a scientific name for every image.")
+        summaries = []
+        for model_path in model_paths:
+            model = joblib.load(model_path)
+            probabilities = np.mean([model.predict_proba(view) for view in rotated_vectors], axis=0)
+            rejector = load_genus_rejector(config, schema, model_path.stem)
+            detail, summary = genus_results(model, evaluation_frame, probabilities, rejector=rejector)
+            summary.update(candidate=model_path.stem, magnification=magnification,
+                           rotation_angles=angles, source=str(excel_path))
+            save_genus_results(output_dir / model_path.stem, detail, summary)
+            summaries.append(summary)
+        pd.DataFrame(summaries).to_csv(output_dir / "model_comparison.csv", index=False)
+        print(f"Direct genus evaluation saved in {output_dir}")
+        return
 
     summaries, details, comparison = {}, [], []
     for model_path in model_paths:

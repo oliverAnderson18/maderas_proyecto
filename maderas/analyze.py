@@ -36,6 +36,32 @@ def matrix_plot(matrix, labels, path, title, vmin=None, vmax=None):
 
 def analyze(cfg):
     frame, schema = load_vectors(cfg)
+    if cfg["classifier"].get("target") == "genus":
+        from .classify import scientific_genus
+        representation = cfg["classifier"].get("select_representation", "dino")
+        frame = frame.copy()
+        frame["genus"] = frame.species_name.map(scientific_genus)
+        train = frame.loc[frame.split.eq("train")]
+        selected = frame.loc[frame.split.eq(cfg["analysis"]["split"])].copy()
+        out = fresh_directory(run_path(cfg, "analysis"))
+        transformer = BlockFeatures(representation).fit(train)
+        pca = PCA(n_components=2).fit(transformer.transform(train))
+        xy = pca.transform(transformer.transform(selected))
+        selected[["PC1", "PC2"]] = xy
+        selected.to_csv(out / "genus_pca.csv", index=False)
+        fig, ax = plt.subplots(figsize=(10, 7))
+        for genus in sorted(selected.genus.unique()):
+            mask = selected.genus.eq(genus).to_numpy()
+            ax.scatter(xy[mask, 0], xy[mask, 1], label=genus, alpha=.7)
+        ax.legend(fontsize=8)
+        ax.set(title=f"{representation} genus PCA (fitted on train only)", xlabel="PC1", ylabel="PC2")
+        fig.tight_layout(); fig.savefig(out / "genus_pca.png", dpi=160); plt.close(fig)
+        confusion = pd.read_csv(run_path(cfg, "classifiers", "confusion_matrix.csv"), index_col=0)
+        matrix_plot(confusion.to_numpy(), confusion.columns, out / "genus_confusion.png", "Genus: true rows / predicted columns")
+        write_json(out / "summary.json", {"target": "genus", "split": cfg["analysis"]["split"],
+                   "pca_explained_variance": pca.explained_variance_ratio_.tolist()})
+        print(f"Genus analysis saved in {out}")
+        return
     train = frame[frame.split == "train"].copy()
     selected = frame[frame.split == cfg["analysis"]["split"]].copy().reset_index(drop=True)
     if len(selected) < 2:

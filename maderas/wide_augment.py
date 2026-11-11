@@ -1,26 +1,3 @@
-"""wan-change (2026-10-23): wide, generic augmentation of the training photos (user decision).
-
-The photos of the training set, FOTOS GO and EUTR_x100 show the same wood pieces (one per species), but the model
-did not recognise them across devices: magnification, rotation, light, colour and sharpness differ. Instead of
-copying the partner devices (device_sim, measured on EUTR_x100 pairs), every train photo gets copies drawn from
-wide ranges that are common for photos of wood cross-sections taken with other microscopes / cameras / phones.
-No parameter is fitted on a test photo; the measured partner values (artifacts/device_gap/device_model.json, zoom
-1.39 / 1.93 / 2.16) were only checked to lie inside the ranges.
-
-One copy = wide_plan (random choices) + apply_wide (the image). The output is a square of OUT_PX pixels, the field
-DINOv2 sees with its 4 x 4 grid of 224-px tiles. Steps, in order:
-
-  geometry  field of view z times the training field (log-uniform, z > 1 = wider field = smaller structures, as the
-            partner photos), any rotation angle, flips, slight shear / aspect change. Where the field runs past the
-            photo (z > 1 or a rotated square), the photo is mirrored (continuous texture, no empty corners).
-  optics    defocus blur, lower resolution (down + up sampling), phone-style sharpening, sensor noise (Gaussian +
-            signal-dependent), JPEG compression.
-  light     tone curve (gain, gamma per channel, offset), contrast, white balance, saturation (down to grey),
-            radial vignetting, linear illumination gradient.
-
-Sizes of the optics (blur sigma, noise) are given in output pixels (= DINOv2 pixels, OUT_PX across the field).
-"""
-
 from __future__ import annotations
 
 import io
@@ -32,7 +9,6 @@ OUT_PX = 896  # 4 tiles x 224 px
 
 DEFAULTS = {
     "copies": 0,
-    "with_augment": False,         # also keep the copies of the augment section (that section still drives YOLO)
     "val_zooms": [0.67, 1.5, 2.5], # degraded validation: one copy of every val photo per zoom (model selection)
     "zoom": [0.5, 3.0],            # field of view / training field, log-uniform
     "rotate": True,                # any angle in [0, 360)
@@ -71,7 +47,7 @@ def wide_settings(cfg):
     if unknown:
         raise ValueError(f"Unknown wide_augment options: {sorted(unknown)}")
     settings = {**DEFAULTS, **given}
-    for key in ('rotate', 'flip', 'with_augment'):
+    for key in ('rotate', 'flip'):
         if type(settings[key]) is not bool:
             raise ValueError(f'wide_augment.{key} must be boolean.')
     for key in ('light_probability', 'optics_probability', 'resolution_probability',
@@ -100,7 +76,7 @@ def wide_settings(cfg):
 
 
 def wide_plan(rng, settings, zoom=None):
-    """Random choices of one copy (JSON-safe). `zoom` fixes the field of view (degraded validation copies)."""
+    """Random choices of one copy (JSON-safe). zoom fixes the field of view (degraded validation copies)."""
     uniform = lambda key: float(rng.uniform(*settings[key]))
     log_uniform = lambda key: float(np.exp(rng.uniform(*np.log(settings[key]))))
     plan = {"zoom": float(zoom) if zoom else log_uniform("zoom"),
@@ -126,17 +102,6 @@ def wide_plan(rng, settings, zoom=None):
             "noise": uniform("noise_sigma"), "shot": uniform("shot_noise"),
             "jpeg": int(round(uniform("jpeg_quality"))) if rng.random() < settings["jpeg_probability"] else None}
     return plan
-
-
-def describe(plan):
-    parts = [f"zoom{plan['zoom']:.2f}", f"rot{plan['angle']:.0f}"] + (["flipH"] if plan["mirror"] else [])
-    if plan["light"]:
-        l = plan["light"]
-        parts.append(f"light(g{l['gain']:.2f},gam{l['gamma']:.2f},c{l['contrast']:.2f},s{l['saturation']:.2f})")
-    if plan["optics"]:
-        o = plan["optics"]
-        parts.append(f"optics(blur{o['blur']:.2f},res{o['resolution']:.2f},n{o['noise']:.1f},jpeg{o['jpeg']})")
-    return " ".join(parts)
 
 
 def geometry(rgb, plan, out=OUT_PX):
@@ -202,7 +167,7 @@ def optics(rgb, o, rng):
 
 
 def apply_wide(image, plan, rng, out=OUT_PX):
-    """One augmented copy (PIL RGB, out x out). `rng` draws only the noise pixels."""
+    """One augmented copy (PIL RGB, out x out). rng draws only the noise pixels."""
     rgb = geometry(np.asarray(image.convert("RGB")), plan, out)
     x = rgb.astype(np.float32)
     if plan["light"]:
@@ -219,14 +184,14 @@ def apply_wide(image, plan, rng, out=OUT_PX):
 
 
 def wide_copy(image, seed, position, copy, settings, zoom=None):
-    """Copy number `copy` of the photo at `position`: reproducible from (seed, position, copy)."""
+    """Copy number copy of the photo at position: reproducible from (seed, position, copy)."""
     rng = np.random.default_rng([int(seed), int(position), int(copy), 7])
     plan = wide_plan(rng, settings, zoom)
     return apply_wide(image, plan, rng), plan
 
 
 def coverage(model_path, settings):
-    """Measured partner values (device_gap) against the ranges: share of measured draws inside each range."""
+    """Measured values (device_gap) against the ranges: share of measured draws inside each range."""
     import json
     model = json.loads(open(model_path, encoding="utf-8").read())
     report = {}

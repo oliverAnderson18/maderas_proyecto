@@ -270,13 +270,28 @@ def prepare_dino(cfg, audit_only=False):
     frame = pd.DataFrame(rows)
     # There are no anatomical labels; constant presence keeps the existing
     # duplicate-aware species split objective well-defined.
-    presence = np.ones((len(frame), 1), dtype=int)
-    frame["split"], score = balanced_splits(frame, presence, cfg["split"]["fractions"],
+    genus_mode = cfg["classifier"].get("target", "species") == "genus"
+    if genus_mode:
+        from .splits import genus_splits
+        frame, excluded_genera = genus_splits(
+            frame, cfg["split"]["fractions"], cfg["seed"],
+            strategy=cfg["split"].get("genus_strategy", "three_way"),
+            scope=cfg["split"].get("genus_scope", "min_three"))
+        score = None
+    else:
+        presence = np.ones((len(frame), 1), dtype=int)
+        frame["split"], score = balanced_splits(frame, presence, cfg["split"]["fractions"],
                                               cfg["seed"], cfg["split"]["balance_attempts"])
     out = fresh_directory(run_path(cfg, "data_audit" if audit_only else "dataset"))
     counts = frame.groupby(["species_id", "species_name", "split"]).size().unstack(fill_value=0)
     counts.reindex(columns=SPLITS, fill_value=0).to_csv(out / "species_by_split.csv")
     frame.to_csv(out / "manifest.csv", index=False)
+    if genus_mode:
+        excluded_genera.to_csv(out / "excluded_insufficient_specimens.csv", index=False)
+        frame.groupby(["genus", "split"]).size().unstack(fill_value=0).reindex(
+            columns=SPLITS, fill_value=0).to_csv(out / "genus_by_split.csv")
+        frame.groupby(["genus", "split"]).specimen_id.nunique().unstack(fill_value=0).reindex(
+            columns=SPLITS, fill_value=0).to_csv(out / "specimens_by_split.csv")
     report = {"mode": "dino", "source": str(raw), "available_images": len(frame),
               "species": int(frame.species_id.nunique()), "excluded_non_eutr_images": sum(excluded.values()),
               "excluded_non_eutr_species": dict(sorted(excluded.items())),
@@ -285,6 +300,16 @@ def prepare_dino(cfg, audit_only=False):
               "requested_fractions": cfg["split"]["fractions"], "audit_only": audit_only,
               "balance_score": score, "anatomical_annotations": False,
               "limitation": "Exact duplicates share a split; distinct photos of one specimen may not."}
+    if genus_mode:
+        report.update(target="genus", genera=int(frame.genus.nunique()),
+                      specimens=int(frame.specimen_id.nunique()),
+                      excluded_insufficient_specimens_images=len(excluded_genera),
+                      specimen_unit="species_id", balance_score=None,
+                      genus_strategy=cfg["split"].get("genus_strategy", "three_way"),
+                      genus_scope=cfg["split"].get("genus_scope", "min_three"),
+                      train_only_genera=sorted(set(frame.loc[frame.split.eq("train"), "genus"]) -
+                                                set(frame.loc[frame.split.eq("test"), "genus"])),
+                      limitation="Specimen identity assumes one distinct physical piece per catalog code; confirm with collection owners.")
     write_json(out / "preparation_report.json", report)
     write_json(out / "config_snapshot.json", cfg)
     if not audit_only:
@@ -364,13 +389,34 @@ def prepare(cfg, audit_only=False):
         raise ValueError("No usable images/annotations remaining. Check source and threshold.")
     frame = pd.DataFrame(rows)
     presence = np.asarray(presence, dtype=int)
-    frame["split"], score = balanced_splits(frame, presence, cfg["split"]["fractions"],
-                                             cfg["seed"], cfg["split"]["balance_attempts"])
+    genus_mode = cfg["classifier"].get("target", "species") == "genus"
+    if genus_mode:
+        from .splits import genus_splits
+        frame["_source_index"] = np.arange(len(frame))
+        frame, excluded_genera = genus_splits(
+            frame, cfg["split"]["fractions"], cfg["seed"],
+            strategy=cfg["split"].get("genus_strategy", "three_way"),
+            scope=cfg["split"].get("genus_scope", "min_three"))
+        original_indices = frame.pop("_source_index").to_numpy(dtype=int)
+        labels = [labels[i] for i in original_indices]
+        presence = presence[original_indices]
+        after = Counter(int(line.split(" ", 1)[0]) for group in labels for line in group)
+        score = None
+    else:
+        frame["split"], score = balanced_splits(frame, presence, cfg["split"]["fractions"],
+                                                 cfg["seed"], cfg["split"]["balance_attempts"])
     # Outputs are only created once data, labels, and splits have been validated.
     out = fresh_directory(run_path(cfg, "data_audit" if audit_only else "dataset"))
     counts = frame.groupby(["species_id", "species_name", "split"]).size().unstack(fill_value=0)
     counts = counts.reindex(columns=SPLITS, fill_value=0)
     counts.to_csv(out / "species_by_split.csv")
+    if genus_mode:
+        excluded_genera.drop(columns="_source_index", errors="ignore").to_csv(
+            out / "excluded_insufficient_specimens.csv", index=False)
+        frame.groupby(["genus", "split"]).size().unstack(fill_value=0).reindex(
+            columns=SPLITS, fill_value=0).to_csv(out / "genus_by_split.csv")
+        frame.groupby(["genus", "split"]).specimen_id.nunique().unstack(fill_value=0).reindex(
+            columns=SPLITS, fill_value=0).to_csv(out / "specimens_by_split.csv")
     trait_rows = []
     for i, name in enumerate(names):
         entry = {"class_id": i, "name": name, "parts_before": before[i], "parts_after": after[i]}
@@ -403,11 +449,31 @@ def prepare(cfg, audit_only=False):
     if not audit_only:
         frame["label_path"] = staged_labels
         frame["label_sha256"] = label_hashes
+    yolo_lists = {}
+    if genus_mode and cfg["split"].get("genus_strategy", "three_way") == "train_test":
+        # YOLO checkpoint validation uses only outer-train specimens. No outer
+        # test image or specimen participates in training or checkpoint choice.
+        frame["yolo_split"] = np.where(frame.split.eq("test"), "held_out_test", "train")
+        rng = np.random.default_rng(cfg["seed"] + 1)
+        for genus, group in frame.loc[frame.split.eq("train")].groupby("genus", sort=True):
+            specimens = sorted(group.specimen_id.unique())
+            if len(specimens) >= 2:
+                validation_specimen = rng.choice(specimens)
+                frame.loc[frame.specimen_id.eq(validation_specimen), "yolo_split"] = "val"
+        if not frame.yolo_split.eq("val").any():
+            raise ValueError("YOLO needs at least one validation specimen inside the classifier training split.")
+        for split in ("train", "val"):
+            path = out / f"yolo_{split}.txt"
+            path.write_text("\n".join(frame.loc[frame.yolo_split.eq(split), "image_path"]) + "\n",
+                            encoding="utf-8")
+            yolo_lists[split] = path.name
     frame.to_csv(out / "manifest.csv", index=False)
-    data_yaml = {"path": str(out.resolve()), "train": "images/train", "val": "images/val",
+    data_yaml = {"path": str(out.resolve()), "train": yolo_lists.get("train", "images/train"),
+                 "val": yolo_lists.get("val", "images/val"),
                  "test": "images/test", "names": dict(enumerate(names))}
     (out / "data.yaml").write_text(yaml.safe_dump(data_yaml, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    absent = {split: [row["name"] for row in trait_rows if row[split] == 0] for split in SPLITS}
+    absent = {split: [row["name"] for row in trait_rows if row[split] == 0]
+              for split in SPLITS if frame.split.eq(split).any()}
     report = {"coco_images": len(coco["images"]), "available_images": len(frame),
               "species": int(frame.species_id.nunique()), "missing_images": missing,
               "eutr_filter_enabled": allowed_species is not None,
@@ -426,11 +492,22 @@ def prepare(cfg, audit_only=False):
               "image_storage": dict(transfer),
               "limitation": "Split by image and species; no physical specimen identifier.",
               "rle_conversion": "Independent external parts; holes are filled, without exact representation in YOLO."}
+    if genus_mode:
+        report.update(target="genus", genera=int(frame.genus.nunique()),
+                      specimens=int(frame.specimen_id.nunique()),
+                      excluded_insufficient_specimens_images=len(excluded_genera),
+                      specimen_unit="species_id",
+                      genus_strategy=cfg["split"].get("genus_strategy", "three_way"),
+                      genus_scope=cfg["split"].get("genus_scope", "min_three"),
+                      yolo_internal_validation_specimens=(int(frame.loc[frame.yolo_split.eq("val"), "specimen_id"].nunique())
+                          if yolo_lists else None),
+                      limitation="Each catalog code is assumed to identify a distinct physical specimen; confirm with collection owners.")
     write_json(out / "preparation_report.json", report)
     write_json(out / "metadata.json", {"class_names": names, "coco_category_ids": [c["id"] for c in categories],
                "config_signature": dataset_signature(cfg), "coco_sha256": file_hash(coco_path),
                "eutr_source_sha256": file_hash(eutr_path) if eutr_path else None,
-               "manifest_sha256": file_hash(out / "manifest.csv"), "versions": runtime_versions()})
+               "manifest_sha256": file_hash(out / "manifest.csv"), "versions": runtime_versions(),
+               **{f"yolo_{split}.txt_sha256": file_hash(out / filename) for split, filename in yolo_lists.items()}})
     write_json(out / "config_snapshot.json", cfg)
     # Keep verification reports inside the current experiment.
     verification = run_path(cfg, "verification")

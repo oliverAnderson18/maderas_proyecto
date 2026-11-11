@@ -114,6 +114,29 @@ def load_config(path):
         if section not in cfg:
             raise ValueError(f"The section: {section} is not available in {path}")
     mode = cfg["data"].get("mode", "coco")
+    target = cfg["classifier"].get("target", "species")
+    if target not in ("species", "genus"):
+        raise ValueError("classifier.target must be species or genus.")
+    if target == "genus":
+        if cfg["data"].get("specimen_unit") != "species_id":
+            raise ValueError("Genus mode requires data.specimen_unit: species_id (one physical piece per catalog code).")
+        representation = cfg["classifier"].get("select_representation")
+        if representation not in ("dino", "yolo", "fusion"):
+            raise ValueError("Direct genus mode requires classifier.select_representation: dino, yolo or fusion.")
+        if mode == "dino" and representation != "dino":
+            raise ValueError("YOLO and fusion representations require data.mode: coco and COCO annotations.")
+        if cfg.get("genus_distance", {}).get("enabled") or cfg.get("species_rejection", {}).get("enabled"):
+            raise ValueError("Disable species_rejection and genus_distance for direct genus classification; old species thresholds are not valid.")
+        strategy = cfg["split"].get("genus_strategy", "three_way")
+        scope = cfg["split"].get("genus_scope", "min_three")
+        if strategy not in ("three_way", "train_test") or scope not in ("min_three", "all"):
+            raise ValueError("split.genus_strategy must be three_way/train_test and split.genus_scope must be min_three/all.")
+        if scope == "all" and strategy != "train_test":
+            raise ValueError("All genera, including singletons, require split.genus_strategy: train_test.")
+        allowed_candidates = {f"{representation}_{name}" for name in ("rf", "svm", "knn")}
+        cv = cfg["classifier"].get("cv", "none")
+        if strategy == "train_test" and cv != "loso" and cfg["classifier"].get("genus_fixed_candidate") not in allowed_candidates:
+            raise ValueError(f"Train/test genus mode requires classifier.genus_fixed_candidate in {sorted(allowed_candidates)}.")
     if mode not in ("coco", "dino"):
         raise ValueError("data.mode must be coco or dino.")
     if mode == "dino" and cfg["classifier"].get("select_representation") != "dino":
@@ -153,6 +176,8 @@ def load_config(path):
     external_preprocess_settings(cfg)
     if cfg["analysis"]["split"] not in ("train", "val", "test"):
         raise ValueError("analysis.split must be train, val or test.")
+    if target == "genus" and cfg["split"].get("genus_strategy") == "train_test" and cfg["analysis"]["split"] == "val":
+        raise ValueError("No validation split in genus train_test mode; set analysis.split to train or test.")
     genus = cfg.setdefault("genus_distance", {})
     if not isinstance(genus, dict):
         raise ValueError("genus_distance must be a configuration mapping.")
@@ -164,6 +189,7 @@ def load_config(path):
         raise ValueError("genus_distance.metric must be cosine, euclidean or mahalanobis.")
     rotation_angles(cfg)
     rejection_settings(cfg)
+    genus_rejection_settings(cfg)
     return cfg
 
 
@@ -186,6 +212,54 @@ def rejection_settings(cfg):
     return settings
 
 
+def genus_rejection_settings(cfg):
+    """Settings for the train-only, specimen-held-out genus novelty threshold."""
+    given = cfg.get("genus_rejection", {})
+    if not isinstance(given, dict) or set(given) - {"enabled", "min_train_known_coverage", "method", "neighbors", "margin_grid", "scope", "min_correct_retention", "per_genus", "prior_specimens", "combined"}:
+        raise ValueError('Unknown genus_rejection setting.')
+    settings = {"enabled": False, "min_train_known_coverage": 0.70, **given}
+    if given.get('scope', 'representation') not in ('representation', 'candidate'):
+        raise ValueError('genus_rejection.scope must be representation or candidate.')
+    if given.get('scope') == 'candidate' and given.get('method') != 'local_support':
+        raise ValueError('Candidate rejection requires genus_rejection.method: local_support.')
+    if 'min_correct_retention' in given:
+        value = given['min_correct_retention']
+        if type(value) not in (int, float) or not np.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError('genus_rejection.min_correct_retention must be in [0,1].')
+        if given.get('scope') != 'candidate':
+            raise ValueError('Correct-retention constraints require candidate scope.')
+    if 'combined' in given and (type(given['combined']) is not bool or (given['combined'] and given.get('scope') != 'candidate')):
+        raise ValueError('Combined rejection requires boolean combined and candidate scope.')
+    if 'per_genus' in given:
+        if type(given['per_genus']) is not bool:
+            raise ValueError('genus_rejection.per_genus must be boolean.')
+        if given['per_genus'] and given.get('scope') != 'candidate':
+            raise ValueError('Per-genus rules require candidate scope.')
+    if 'prior_specimens' in given:
+        value = given['prior_specimens']
+        if type(value) not in (int, float) or not np.isfinite(value) or value <= 0:
+            raise ValueError('genus_rejection.prior_specimens must be positive.')
+    # Preserve the legacy settings signature for existing saved experiments.
+    if given.get('method', 'centroid') != 'centroid':
+        settings.update(method=given.get('method'), neighbors=given.get('neighbors', 3),
+                        margin_grid=given.get('margin_grid', [-2.0, 0.0, 0.02, 0.05, 0.1]))
+        if settings['method'] != 'local_support':
+            raise ValueError('genus_rejection.method must be centroid or local_support.')
+        if type(settings['neighbors']) is not int or settings['neighbors'] < 1:
+            raise ValueError('genus_rejection.neighbors must be a positive integer.')
+        margins = settings['margin_grid']
+        if not isinstance(margins, list) or not margins or any(type(v) not in (int, float) or not np.isfinite(v) or not -2 <= v <= 2 for v in margins):
+            raise ValueError('genus_rejection.margin_grid must contain finite values in [-2, 2].')
+    if type(settings["enabled"]) is not bool:
+        raise ValueError("genus_rejection.enabled must be boolean.")
+    acceptance = settings["min_train_known_coverage"]
+    if type(acceptance) not in (int, float) or not np.isfinite(acceptance) or not 0 < acceptance < 1:
+        raise ValueError("genus_rejection.min_train_known_coverage must be between 0 and 1.")
+    if settings["enabled"] and cfg.get("classifier", {}).get("target", "species") != "genus":
+        raise ValueError("genus_rejection requires classifier.target: genus.")
+    return settings
+
+
 def run_path(cfg, *parts):
     return Path(cfg["run_dir"]).joinpath(*parts)
 
@@ -196,6 +270,8 @@ def dataset_signature(cfg):
     it forces user to change the experiment or produce a new one.
     """
     fields = {key: cfg[key] for key in ("data", "filter", "split", "seed")}
+    if cfg.get("classifier", {}).get("target", "species") != "species":
+        fields["target"] = cfg["classifier"]["target"]
     eutr_path = cfg["data"].get("eutr_species_xlsx")
     if eutr_path:
         fields["eutr_species_sha256"] = file_hash(eutr_path)
@@ -215,6 +291,10 @@ def dataset_metadata(cfg):
         raise ValueError("The data/splits/threshold have changed. Use a new run_dir and prepare again.")
     if file_hash(path.parent / "manifest.csv") != result["manifest_sha256"]:
         raise ValueError("The dataset manifest has been modified after preparation.")
+    for name in ("yolo_train.txt", "yolo_val.txt"):
+        expected = result.get(name + "_sha256")
+        if expected and file_hash(path.parent / name) != expected:
+            raise ValueError(f"The internal YOLO {name} list changed after preparation.")
     return result
 
 
@@ -223,7 +303,7 @@ def manifest(cfg):
     Loads the table corresponding to the experiment and verifies that the dataset and config are still valid.
     """
     dataset_metadata(cfg)
-    return pd.read_csv(run_path(cfg, "dataset", "manifest.csv"), dtype={"species_id": str, "image_id": str, "sha256": str})
+    return pd.read_csv(run_path(cfg, "dataset", "manifest.csv"), dtype={"species_id": str, "image_id": str, "sha256": str, "specimen_id": str})
 
 
 def validate_prepared_files(cfg):

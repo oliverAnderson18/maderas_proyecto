@@ -7,7 +7,7 @@ import pandas as pd
 from .common import dino_signature, read_json, rotation_angles, run_path, file_hash
 from .features import Extractor, anatomy_columns, model_hash, resolve_magnification
 from .segment import trained_weights
-from .classify import load_genus_model, load_species_rejector
+from .classify import load_genus_model, load_genus_rejector, load_species_rejector
 
 
 class Predictor:
@@ -19,6 +19,8 @@ class Predictor:
         self.selection = read_json(run_path(cfg, "classifiers", "selection.json"))
         if self.schema["vectors_sha256"] != self.selection["vectors_sha256"]:
             raise ValueError("The classifier was trained with other vectors.")
+        self.genus_rejector = (load_genus_rejector(cfg, self.schema, self.selection["candidate"])
+                                if self.selection.get("target") == "genus" else None)
         self.dino_only = cfg["data"].get("mode") == "dino"
         if not self.dino_only and file_hash(trained_weights(cfg)) != self.schema["yolo_sha256"]:
             raise ValueError("The YOLO weights differ from those used to extract the vectors.")
@@ -54,6 +56,21 @@ class Predictor:
         ranking = np.argsort(-probabilities, kind="stable")[:top_k]
         predicted = (str(self.pipeline.classes_[np.argmax(probabilities)]) if len(angles) > 1
                      else str(self.pipeline.predict(frame)[0]))
+        if self.selection.get("target") == "genus":
+            raw_genus = str(self.pipeline.classes_[np.argmax(probabilities)])
+            result = {"target": "genus", "image": str(image_path), "model": self.selection["candidate"],
+                    "predicted_genus": raw_genus, "final_genus": raw_genus,
+                    "confidence": float(probabilities.max()), "rejection_enabled": self.genus_rejector is not None,
+                    "rotation_angles": angles, "magnification": magnification,
+                    "top_k": [{"genus": str(self.pipeline.classes_[i]), "probability": float(probabilities[i])} for i in ranking]}
+            if self.genus_rejector is not None:
+                novelty = (self.genus_rejector.predict_details(frame, [raw_genus], probabilities=probabilities)
+                           if hasattr(self.genus_rejector, '_compare_combined') else
+                           self.genus_rejector.predict_details(frame, [raw_genus])).iloc[0]
+                result.update(genus_rejection_distance=float(novelty.genus_rejection_distance),
+                              genus_rejection_threshold=float(novelty.genus_rejection_threshold),
+                              genus_accepted=bool(novelty.genus_accepted), final_genus=str(novelty.final_genus))
+            return result
         result = {"image": str(image_path), "model": self.selection["candidate"],
                 "predicted_species": predicted, "rotation_angles": angles,
                 "top_k": [{"species_id": str(self.pipeline.classes_[i]),

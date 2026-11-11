@@ -16,7 +16,7 @@ def main():
     4. Executes the corresponding stage
     """
     parser = argparse.ArgumentParser(description="Clean pipeline YOLO11 + DINOv2 -> RF/SVM")
-    parser.add_argument("command", choices=["doctor", "audit-data", "prepare", "prepare-external", "train-yolo", "extract", "train-classifiers", "train-genus", "train-species-rejection", "analyze", "predict"])
+    parser.add_argument("command", choices=["doctor", "audit-data", "prepare", "prepare-external", "train-yolo", "extract", "train-classifiers", "calibrate-genus-rejection", "train-genus", "train-species-rejection", "analyze", "predict"])
     parser.add_argument("--input", type=Path, help="Flat folder of species-coded external photos (prepare-external)")
     parser.add_argument("--config", default="config.yaml", help="All paths are resolved relative to this YAML file.")
     parser.add_argument("--resume", action="store_true", help="Resumes exclusively train-yolo")
@@ -24,6 +24,8 @@ def main():
     parser.add_argument("--output", type=Path, help="Ouput JSON for prediction")
     args = parser.parse_args()
     cfg = load_config(args.config)
+    if cfg["classifier"].get("target") == "genus" and args.command in ("train-genus", "train-species-rejection"):
+        parser.error("Direct genus training uses train-classifiers; legacy species-centroid/rejection commands are disabled.")
     if args.resume and args.command != "train-yolo":
         parser.error("--resume only applies to train-yolo")
     if args.command == "doctor":
@@ -63,6 +65,9 @@ def main():
     elif args.command == "train-classifiers":
         from .classify import train_classifiers
         train_classifiers(cfg)
+    elif args.command == "calibrate-genus-rejection":
+        from .classify import calibrate_genus_rejection
+        calibrate_genus_rejection(cfg)
     elif args.command == "train-genus":
         from .classify import train_genus
         train_genus(cfg)

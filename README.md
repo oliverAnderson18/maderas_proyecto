@@ -609,3 +609,166 @@ a medir la exactitud externa ni sustituyen un entrenamiento completo.
 
 No se necesitan scripts auxiliares de generación de PDF o de verificación
 manual para ejecutar el pipeline.
+# Direct genus training (specimen-disjoint)
+
+Direct genus training uses `classifier.target: genus` and
+`data.specimen_unit: species_id`. For DINO alone, use `data.mode: dino`;
+for YOLO or YOLO+DINO fusion, use `data.mode: coco`. This collection-specific assumption means
+one distinct physical specimen per catalog code; it is based on the acquisition
+information, not inferred from image appearance. Confirm catalog aliases with the
+collection owners. Scientific genus labels come from the first word of the
+catalog name, but the **classifier is trained directly on genus**, not on species.
+
+In the original `three_way` strategy, only genera with at least three specimens
+are retained. Each complete specimen is assigned to exactly one of train,
+validation or test. Exact duplicate files
+with conflicting specimen IDs cause an error. Fractions apply to specimen counts,
+with a minimum of one specimen per genus per partition. In the earlier
+`experiment_genus_001` run on original EUTR data with seed 42:
+**8 genera, 29 catalog specimens, 311 photos**;
+train/val/test contain **136/93/82 photos** and **13/8/8 specimens**.
+Excluded images are listed in `dataset/excluded_insufficient_specimens.csv`;
+original source files are never deleted. This is a single grouped holdout,
+not cross-validation. External tests that reuse the same physical specimens
+are not evidence of independence from training.
+
+The following commands describe the earlier DINO-only `three_way` configuration;
+restore that configuration in a separate YAML file before running them:
+
+```powershell
+python -m maderas audit-data --config config.local.yaml
+python -m maderas prepare --config config.local.yaml
+python -m maderas extract --config config.local.yaml
+python -m maderas train-classifiers --config config.local.yaml
+python -m maderas analyze --config config.local.yaml
+```
+
+Use a new `run_dir` for each experiment. There is no YOLO training step in this
+mode. DINO remains frozen; tiles, orientation alignment and training augmentation
+use the existing settings. Synthetic views are generated **after** splitting.
+In `three_way` mode, RF, SVM and KNN are trained with genus labels; the
+candidate is selected by validation macro F1 (averaged with degraded-validation
+macro F1 when enabled).
+Test metrics never select the winner. Scores for other test candidates are
+diagnostic and must not be used to change that selection.
+
+Open the existing viewer, even before running an external evaluation:
+
+```powershell
+python -m streamlit run external_evaluation_app.py -- --experiment experiment_genus_001 --evaluation external_evaluation_internal_test
+```
+
+The evaluation menu also contains `external_evaluation_internal_train` and
+`external_evaluation_internal_val`. The genus view shows known-genus accuracy,
+macro F1, specimen-balanced accuracy for internal data, per-image rankings and a
+confusion matrix. It reads saved predictions without recomputing embeddings.
+
+External evaluation of that earlier experiment uses:
+
+```powershell
+python -m maderas prepare-external --config config.local.yaml --input test_images_EUTR_100 --output artifacts/external_inputs/genus_eutr_100_roi
+python evaluate_external.py experiment_genus_001 --manifest artifacts/external_inputs/genus_eutr_100_roi/manifest.csv --models dino_rf dino_svm dino_knn --batch 1 --output-name external_evaluation_eutr_100
+```
+
+If a verified external manifest already exists, reuse it and skip preparation.
+External genera outside the trained eight are counted separately and excluded
+from closed-set accuracy/F1. **There is no fitted unknown-genus rejection in this
+mode.** The old species rejector and auxiliary species-centroid genus branch are
+disabled: their thresholds and targets are inappropriate for direct genus models.
+Confidence values are scores, not guarantees of external correctness.
+
+For legacy species experiments omit `classifier.target` or set it to `species`,
+restore the appropriate `data.mode`/`raw_dir`, and use a separate experiment.
+Old saved experiment configurations and results remain unchanged.
+
+## Two-to-one genus experiment without validation
+
+The YAML files now demonstrate a separate `experiment_genus_2to1_fusion_001` run:
+
+```yaml
+split:
+  fractions: [0.70, 0.15, 0.15]  # Used by species or three_way genus mode
+  genus_strategy: train_test
+  genus_scope: min_three
+classifier:
+  target: genus
+  select_representation: fusion
+  genus_fixed_candidate: fusion_svm
+```
+
+`min_three` keeps the eight EUTR genera with at least three catalog codes
+(29 assumed physical specimens in this collection). Whole specimens are assigned
+to train or test; three specimens become two train and one test. With four or
+more, the integer allocation is the closest feasible approximation to 2:1.
+There is no validation set or validation-based model selection. Choose
+`genus_fixed_candidate` (for example `fusion_rf`, `fusion_svm` or `fusion_knn`
+with the configured fusion representation) **before** inspecting
+test. The other candidates' test results are diagnostics, not grounds to switch
+the selected model. Degraded validation is skipped in this mode.
+
+With `data.mode: coco`, `prepare` also creates `dataset/yolo_train.txt` and
+`dataset/yolo_val.txt`. The lists subdivide only outer-train specimens: YOLO
+uses them to choose `best.pt` without seeing the outer genus test. Run
+`train-yolo` after `prepare` and before `extract`. Fusion then trains the
+genus classifier on the combined anatomical YOLO and visual DINO vectors.
+`classifier.select_representation` can be `yolo`, `dino` or `fusion` in COCO
+mode; the fixed candidate prefix must match it (for example `yolo_svm`).
+In DINO-only mode, use `data.mode: dino`, `data.raw_dir: data/raw_selected/images`,
+`select_representation: dino` and `genus_fixed_candidate: dino_svm`.
+
+To include every genus, set `split.genus_scope: all`. A genus represented by
+only one catalog specimen is used for training but cannot contribute an
+independent test result; two-specimen genera are split one/one. Inspect
+`dataset/specimens_by_split.csv` and `dataset/preparation_report.json` for the
+actual counts and train-only genera. The eight-genus rule counts catalog codes,
+not necessarily named species: three codes are identified only to genus.
+
+To restore the earlier three-part genus experiment, set
+`split.genus_strategy: three_way` and `split.genus_scope: min_three`; the
+classifier is selected on validation macro F1. To train species instead, set
+`classifier.target: species`; the existing species splits and model selection
+remain in force. Use a new `run_dir` whenever changing any of these settings.
+
+Run the configured fusion experiment with `prepare`, `train-yolo`, `extract`,
+`train-classifiers`, and optionally `analyze`, using `--config config.local.yaml`.
+From the repository directory:
+
+```powershell
+python -m maderas audit-data --config config.local.yaml
+python -m maderas prepare --config config.local.yaml
+python -m maderas train-yolo --config config.local.yaml
+python -m maderas extract --config config.local.yaml
+python -m maderas train-classifiers --config config.local.yaml
+python -m maderas analyze --config config.local.yaml
+```
+
+Open the saved test results in the app with
+`--evaluation external_evaluation_internal_test`. There is no
+`external_evaluation_internal_val` in this mode.
+
+### Rejecting unknown genera in an existing genus experiment
+
+Set `genus_rejection.enabled: true` in the YAML. The threshold is fitted from
+**original train images only**: each train specimen is compared with the other
+train specimens of its genus; images compared with other genera provide proxy
+unknowns. A cosine-distance threshold maximizes their balanced discrimination,
+subject to `min_train_known_coverage`. This is a training proxy, not a guarantee
+for new devices or wood specimens. The classifier's raw genus and probability
+remain visible; the final genus becomes `No conocido` above the threshold.
+
+If classifiers already exist, this command fits rejection for their YOLO, DINO
+and fusion representations and refreshes saved internal results without
+retraining the image models:
+
+```powershell
+python -m maderas calibrate-genus-rejection --config config.local.yaml
+```
+
+Run external evaluation again to populate the new rejection fields. Closed-set
+accuracy and macro F1 still use known genera and raw predictions. The app also
+shows known-genus coverage, unknown-genus rejection and open-set accuracy.
+These values must be interpreted together: a strict threshold can reject valid
+known genera. A species absent from training but belonging to a trained genus
+may still receive that genus; this mechanism rejects *unfamiliar genera*, not
+individual unknown species.
+

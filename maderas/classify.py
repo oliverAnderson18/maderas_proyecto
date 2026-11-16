@@ -638,7 +638,7 @@ class LocalSupportRejector(BaseEstimator):
                     success, rejection = rate(a & correct,k), rate(~a,u)
                     penalty = .05*strength*((t-self.threshold_)**2 +
                         ((margin-self.margin_threshold_)/4)**2)
-                    key = ((success+rejection)/2-penalty, rate(a,good), -abs(t-self.threshold_))
+                    key = (self.known_weight*success+(1-self.known_weight)*rejection-penalty, rate(a,good), -abs(t-self.threshold_))
                     if best is None or key > best[0]:
                         best=(key,float(t),float(margin),a)
             if best is None:
@@ -700,7 +700,7 @@ class CandidateLocalSupportRejector(LocalSupportRejector):
         correct = detail.correct.to_numpy(dtype=bool)
         w = detail.weight.to_numpy()
         def rate(a,p): return float(w[a&p].sum()/w[p].sum()) if p.any() else 0.
-        def objective(a): return (rate(a&correct,known)+rate(~a,~known))/2
+        def objective(a): return self.known_weight*rate(a&correct,known)+(1-self.known_weight)*rate(~a,~known)
         columns = [f'probability_{i}' for i in range(len(self.classes_))]
         prob = detail[columns].to_numpy()
         ordered = np.sort(prob,axis=1)
@@ -769,6 +769,9 @@ class CandidateLocalSupportRejector(LocalSupportRejector):
         if not views.image_id.isin(originals.image_id).all():
             raise ValueError('Calibration training views contain a source outside train.')
         self.classes_ = np.asarray(sorted(originals.genus.unique()))
+        self.known_weight = classifier_settings.get('open_set_known_weight', 0.5)
+        if isinstance(self.known_weight, bool) or not isinstance(self.known_weight, (int, float)) or not np.isfinite(self.known_weight) or not 0 <= self.known_weight <= 1:
+            raise ValueError('classifier.open_set_known_weight must be a number in [0, 1].')
         if len(self.classes_) < 3:
             raise ValueError('Genus-held-out calibration requires at least three genera.')
         records = []
@@ -817,7 +820,7 @@ class CandidateLocalSupportRejector(LocalSupportRejector):
                 # Accepting a known error cannot improve this objective.
                 known_success = rate(accepted & correct, known)
                 unknown_rejection = rate(~accepted, ~known)
-                key = ((known_success + unknown_rejection)/2, coverage, -float(threshold), float(minimum_margin))
+                key = (self.known_weight*known_success + (1-self.known_weight)*unknown_rejection, coverage, -float(threshold), float(minimum_margin))
                 if best is None or key > best[0]:
                     best = (key, float(threshold), float(minimum_margin), accepted.copy())
         if best is None:
@@ -833,13 +836,13 @@ class CandidateLocalSupportRejector(LocalSupportRejector):
             method='candidate_local_support_LOSO_LOGO', threshold=self.threshold_,
             margin_threshold=self.margin_threshold_, neighbors=self.neighbors,
             min_train_known_coverage=self.min_train_known_coverage,
-            min_correct_retention=min_correct_retention,
+            min_correct_retention=min_correct_retention, open_set_known_weight=self.known_weight,
             leave_one_specimen_out_known_acceptance=rate(accepted, known),
             known_correct_retention=rate(accepted, known & correct),
             known_error_rejection=rate(~accepted, known & ~correct),
             known_correct_accepted_fraction=rate(accepted & correct, known),
             other_genus_proxy_rejection=rate(~accepted, ~known),
-            balanced_proxy_score=(rate(accepted & correct, known)+rate(~accepted, ~known))/2,
+            balanced_proxy_score=self.known_weight*rate(accepted & correct, known)+(1-self.known_weight)*rate(~accepted, ~known),
             genus_rules=self.genus_rules_, per_genus_enabled=per_genus, prior_specimens=prior_specimens,
             calibration_images=int(known.sum()), calibration_specimens=int(originals.specimen_id.nunique()),
             reference_photos=len(originals), specimens_per_genus=originals.groupby('genus').specimen_id.nunique().astype(int).to_dict(),
@@ -852,7 +855,7 @@ class CandidateLocalSupportRejector(LocalSupportRejector):
                 known_error_rejection=rate(~accepted, known & ~correct),
                 known_correct_accepted_fraction=rate(accepted & correct, known),
                 other_genus_proxy_rejection=rate(~accepted, ~known),
-                balanced_proxy_score=(rate(accepted & correct, known)+rate(~accepted, ~known))/2)
+                balanced_proxy_score=self.known_weight*rate(accepted & correct, known)+(1-self.known_weight)*rate(~accepted, ~known))
         detail['calibration_accepted'] = accepted
         self.calibration_['per_genus'] = {}
         for genus in self.classes_:
@@ -862,6 +865,67 @@ class CandidateLocalSupportRejector(LocalSupportRejector):
                 correct_accepted_fraction=rate(accepted & correct, population),
                 correct_images=int((population & correct).sum()), images=int(population.sum()))
         return self
+
+
+class ConfidenceGenusRejector(CandidateLocalSupportRejector):
+    """Fixed top-class probability threshold; no distance or margin veto."""
+    def __init__(self, threshold):
+        self.threshold_ = float(threshold)
+        self.calibration_ = dict(method='confidence', threshold=self.threshold_,
+                                note='Fixed in configuration; not calibrated using test images.')
+
+    def calibrate(self, detail, retention):
+        """Equal genus/specimen weights; retain correct known OOF predictions."""
+        detail = detail.copy()
+        known = detail.kind.eq('known_loso').to_numpy()
+        correct = detail.correct.to_numpy(bool)
+        if not (known & correct).any() or known.all() or not known.any():
+            raise ValueError('Confidence calibration needs correct known predictions and LOGO unknowns.')
+        weights = np.zeros(len(detail))
+        for population in (known, ~known):
+            weights[population] = genus_training_weights(detail.loc[population])
+        confidence = detail.confidence.to_numpy(float)
+        def rate(mask, population):
+            return float(weights[mask & population].sum()/weights[population].sum())
+        thresholds = np.unique(np.r_[0., 1., confidence, np.nextafter(confidence, np.inf)])
+        records, best = [], None
+        for threshold in thresholds[thresholds <= 1]:
+            accepted = confidence >= threshold
+            kept = rate(accepted, known & correct)
+            success, rejection = rate(accepted & correct, known), rate(~accepted, ~known)
+            coverage = rate(accepted, known)
+            score = (success + rejection)/2
+            records.append(dict(threshold=threshold, correct_retention=kept,
+                known_correct_accepted=success, unknown_rejection=rejection,
+                known_coverage=coverage, selection_score=score, feasible=kept+1e-12 >= retention))
+            key = (score, kept, coverage, -float(threshold))
+            if kept+1e-12 >= retention and (best is None or key > best[0]):
+                best = key, float(threshold), records[-1]
+        if best is None:
+            raise ValueError('No feasible confidence threshold.')
+        _, self.threshold_, result = best
+        self.calibration_ = dict(method='confidence_loso_logo', **result,
+            min_correct_retention=retention, known_images=int(known.sum()),
+            unknown_proxy_images=int((~known).sum()),
+            note='Train-only development calibration after hyperparameter selection; not nested validation. The retention target is not an external guarantee.')
+        detail['weight'] = weights
+        detail['calibration_accepted'] = confidence >= self.threshold_
+        self.calibration_records_ = detail
+        self.threshold_search_ = pd.DataFrame(records)
+        return self
+
+    def predict_details(self, X, predicted_genera, probabilities=None):
+        if probabilities is None:
+            raise ValueError('Confidence rejection requires classifier probabilities.')
+        confidence = np.atleast_2d(probabilities).max(axis=1)
+        if len(confidence) != len(X):
+            raise ValueError('One probability vector per image is required.')
+        accepted = confidence >= self.threshold_
+        return pd.DataFrame(dict(genus_rejection_distance=np.full(len(X), np.nan),
+            genus_rejection_threshold=self.threshold_, genus_rejection_score=confidence,
+            genus_rejection_score_threshold=self.threshold_, genus_rejection_rule='confidence',
+            genus_rejection_reason=np.where(accepted, 'accepted', 'low_confidence'),
+            genus_accepted=accepted, final_genus=np.where(accepted, predicted_genera, 'No conocido')))
 
 
 def load_genus_rejector(cfg, schema, candidate):
@@ -889,6 +953,51 @@ def fit_genus_rejectors(cfg, frame, schema, fitted_models=None, training_views=N
     settings = genus_rejection_settings(cfg)
     if not settings["enabled"]:
         return {}
+    if settings.get('method') == 'confidence':
+        directory = fresh_directory(run_path(cfg, 'genus_rejection'))
+        models, metadata = {}, dict(settings=settings, vectors_sha256=schema['vectors_sha256'], scope='candidate', models={})
+        if settings.get('calibrate_confidence'):
+            from sklearn.base import clone
+            source = manifest(cfg).set_index('image_id')
+            originals = frame.loc[frame.split.eq('train')].copy()
+            views = load_training_views(cfg, frame, schema) if training_views is None else training_views.copy()
+            for rows in (originals, views):
+                for key in ('genus', 'specimen_id'):
+                    rows[key] = rows.image_id.map(source[key])
+            loso = pd.read_csv(run_path(cfg, 'classifiers', 'loso_predictions.csv'), dtype={'specimen_id': str, 'image_id': str})
+        for path in sorted(run_path(cfg, 'classifiers').glob('*_*.joblib')):
+            model = ConfidenceGenusRejector(settings['confidence_threshold'])
+            if settings.get('calibrate_confidence'):
+                known = loso.loc[loso.candidate.eq(path.stem)].copy()
+                if known.empty or set(known.image_id) != set(originals.image_id):
+                    raise ValueError('Matching train-only LOSO predictions required for confidence calibration.')
+                known['kind'] = 'known_loso'
+                known['genus'] = known.true_genus
+                known['correct'] = known.true_genus.eq(known.predicted_genus)
+                records = [known]
+                estimator = fitted_models[path.stem] if fitted_models is not None else joblib.load(path)
+                for genus, query in originals.groupby('genus', sort=True):
+                    fitting = views.loc[views.genus.ne(genus)]
+                    if set(fitting.specimen_id) & set(query.specimen_id):
+                        raise ValueError('LOGO specimen leakage.')
+                    fold = fit_genus_candidate(clone(estimator), fitting, cfg['classifier'])
+                    probabilities = fold.predict_proba(query)
+                    prediction = np.asarray(fold.classes_)[probabilities.argmax(axis=1)]
+                    records.append(pd.DataFrame(dict(image_id=query.image_id.to_numpy(),
+                        specimen_id=query.specimen_id.astype(str).to_numpy(), genus=genus,
+                        true_genus=genus, predicted_genus=prediction, confidence=probabilities.max(axis=1),
+                        correct=False, kind='unknown_logo_proxy')))
+                    print(f'Confidence {path.stem}: LOGO held out {genus}', flush=True)
+                model.calibrate(pd.concat(records, ignore_index=True), settings['min_correct_retention'])
+                model.calibration_records_.to_csv(directory / f'{path.stem}_calibration.csv', index=False)
+                model.threshold_search_.to_csv(directory / f'{path.stem}_threshold_search.csv', index=False)
+                print(f'Confidence {path.stem}: threshold={model.threshold_:.4f}', flush=True)
+            output = directory / path.name
+            joblib.dump(model, output)
+            models[path.stem] = model
+            metadata['models'][path.stem] = {**model.calibration_, 'sha256': file_hash(output), 'classifier_sha256': file_hash(path)}
+        write_json(directory / 'metadata.json', metadata)
+        return models
     source = manifest(cfg).set_index("image_id")
     train = frame.loc[frame.split.eq("train")].copy()
     if not train.image_id.isin(source.index).all():
@@ -978,13 +1087,15 @@ def genus_results(model, frame, probabilities=None, rejector=None):
         final = detail.final_genus.to_numpy()
         desired = np.where(known, truth, "No conocido")
         score.update(rejection_enabled=True, genus_rejection_threshold=rejector.threshold_,
-                     genus_rejection_metric="cosine", genus_rejection_calibration=rejector.calibration_,
+                     genus_rejection_metric=('confidence' if isinstance(rejector, ConfidenceGenusRejector) else 'cosine'), genus_rejection_calibration=rejector.calibration_,
                      known_coverage=float(accepted[known].mean()) if known.any() else None,
                      unknown_rejection_rate=float((~accepted[~known]).mean()) if (~known).any() else None,
                      accepted_known_accuracy=float(np.mean(prediction[known & accepted] == truth[known & accepted]))
                      if (known & accepted).any() else None,
                      open_set_accuracy=float(np.mean(final == desired)) if len(frame) else None,
-                     note="Closed-set metrics use raw predictions on known genera. Open-set accuracy also counts rejected unseen genera; the threshold was fitted on train specimens only.")
+                     note=("Closed-set metrics use raw predictions on known genera. Confidence rejection uses the saved threshold; see calibration metadata for fixed versus LOSO/LOGO calibration."
+                           if isinstance(rejector, ConfidenceGenusRejector) else
+                           "Closed-set metrics use raw predictions on known genera. Open-set accuracy also counts rejected unseen genera; the threshold was fitted on train specimens only."))
         correct_known = known & (prediction == truth)
         known_success = float(np.mean(accepted[known] & (prediction[known] == truth[known]))) if known.any() else None
         unknown_success = score['unknown_rejection_rate']
@@ -1079,7 +1190,7 @@ def tune_genus_loso(cfg, frame, fit, candidates, out):
     labels = sorted(originals.genus.unique())
     joint = cfg['classifier'].get('selection_objective', 'f1') == 'open_set'
     rejection_settings_ = genus_rejection_settings(cfg)
-    if joint and (not rejection_settings_['enabled'] or rejection_settings_.get('scope') != 'candidate'):
+    if joint and (not rejection_settings_['enabled'] or rejection_settings_.get('scope') != 'candidate' or rejection_settings_.get('method') == 'confidence'):
         raise ValueError('Joint open-set selection requires enabled candidate rejection.')
     defaults = {
         # Refined after the first coarse search: extend a boundary when the

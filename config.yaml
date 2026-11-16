@@ -1,6 +1,6 @@
 # The relative routs are resolved from the directory of THIS file.
 seed: 42
-run_dir: artifacts/experiment_genus_combined_rejection
+run_dir: artifacts/experiment_genus_confidence_loso_logo_80
 data:
   mode: coco  # Train YOLO11-seg on anatomy masks, then extract YOLO and DINO vectors.
   raw_dir: data/raw_selected  # Contains images/ and instances_selected.json.
@@ -43,7 +43,7 @@ dino:
   # DINO weights stay frozen. Inference rotation pooling defaults to a single original view.
   tile_batch: 2  # Maximum DINO patches per forward pass
 classifier:
-  selection_objective: open_set  # Rank every hyperparameter setting by correct-known acceptance and proxy-unknown rejection.
+  selection_objective: f1  # Select classifiers by train-only LOSO F1; calibrate rejection afterwards.
   cv: loso  # LOSO validates and selects hyperparameters/model using train specimens only.
   target: genus  # species preserves the legacy pipeline; genus uses whole-specimen splits.
   select_representation: fusion  # yolo, dino or fusion; fusion combines both feature blocks.
@@ -89,16 +89,10 @@ species_rejection:
   target_known_acceptance: 0.95
 
 genus_rejection:
-  combined: true  # Compare distance baseline vs three distance/classifier score mixtures on train only.
-  per_genus: true  # Calibrate by predicted genus for each candidate; train-only OOF.
-  prior_specimens: 4.0  # Stronger global-rule regularization with few independent specimens.
-  min_correct_retention: 0.95  # Preserve >=95% of weighted known correct OOF predictions; not 95% of all images.
-  scope: candidate  # Nine separate rules (dino_svm, dino_rf, etc.); uses each candidate's held-out predictions.
-  method: local_support  # Per-specimen photo neighbours instead of one averaged genus centroid.
-  neighbors: 3  # Average the nearest available original photos within each specimen (up to 3).
-  margin_grid: [-2.0, 0.0, 0.02, 0.05, 0.1]  # Calibrated competitor gap; -2 disables the gap condition.
-  enabled: true  # Reject a genus prediction when its cosine distance to the predicted genus exceeds the fitted threshold.
-  min_train_known_coverage: 0.70  # Retained for comparison; fitted from train-only LOSO/LOGO proxy support.
+  enabled: true
+  method: confidence  # Accept the top predicted genus solely by its classifier probability.
+  calibrate_confidence: true  # After LOSO hyperparameter selection, tune confidence using known LOSO and unknown LOGO predictions.
+  min_correct_retention: 0.80  # Keep >=80% of weighted correct known LOSO predictions; no guarantee for external images.
 
 
 external_preprocess:

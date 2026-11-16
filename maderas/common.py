@@ -215,8 +215,25 @@ def rejection_settings(cfg):
 def genus_rejection_settings(cfg):
     """Settings for the train-only, specimen-held-out genus novelty threshold."""
     given = cfg.get("genus_rejection", {})
-    if not isinstance(given, dict) or set(given) - {"enabled", "min_train_known_coverage", "method", "neighbors", "margin_grid", "scope", "min_correct_retention", "per_genus", "prior_specimens", "combined"}:
+    if not isinstance(given, dict) or set(given) - {"enabled", "min_train_known_coverage", "method", "neighbors", "margin_grid", "scope", "min_correct_retention", "per_genus", "prior_specimens", "combined", "confidence_threshold", "calibrate_confidence"}:
         raise ValueError('Unknown genus_rejection setting.')
+    if given.get('method') == 'confidence':
+        threshold = given.get('confidence_threshold', 0.5)
+        if type(threshold) not in (int, float) or not np.isfinite(threshold) or not 0 <= threshold <= 1:
+            raise ValueError('genus_rejection.confidence_threshold must be in [0, 1].')
+        if type(given.get('enabled', False)) is not bool:
+            raise ValueError('genus_rejection.enabled must be boolean.')
+        if given.get('enabled') and cfg.get('classifier', {}).get('target') != 'genus':
+            raise ValueError('Confidence genus rejection requires classifier.target: genus.')
+        settings = dict(enabled=given.get('enabled', False), method='confidence', scope='candidate', confidence_threshold=float(threshold))
+        if given.get('calibrate_confidence', False):
+            retention = given.get('min_correct_retention', 0.95)
+            if type(retention) not in (int, float) or not np.isfinite(retention) or not 0 < retention <= 1:
+                raise ValueError('Confidence min_correct_retention must be in (0, 1].')
+            settings.update(calibrate_confidence=True, min_correct_retention=float(retention))
+        if type(given.get('calibrate_confidence', False)) is not bool:
+            raise ValueError('calibrate_confidence must be boolean.')
+        return settings
     settings = {"enabled": False, "min_train_known_coverage": 0.70, **given}
     if given.get('scope', 'representation') not in ('representation', 'candidate'):
         raise ValueError('genus_rejection.scope must be representation or candidate.')

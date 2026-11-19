@@ -945,7 +945,14 @@ def load_genus_rejector(cfg, schema, candidate):
     if metadata.get('scope') == 'candidate':
         if file_hash(run_path(cfg, 'classifiers', f'{key}.joblib')) != metadata['models'][key]['classifier_sha256']:
             raise ValueError(f'Classifier changed after rejection calibration: {key}.')
-    return joblib.load(path)
+    rejector = joblib.load(path)
+    if mode := cfg.get("genus_rejection_mode"):
+        from .rejection_modes import mode_rejector
+
+        if not isinstance(rejector, ConfidenceGenusRejector) or not metadata["settings"].get("calibrate_confidence"):
+            raise ValueError("This rejection mode requires saved LOSO/LOGO confidence calibration.")
+        return mode_rejector(directory, key, mode)
+    return rejector
 
 
 def fit_genus_rejectors(cfg, frame, schema, fitted_models=None, training_views=None, calibrated_models=None):

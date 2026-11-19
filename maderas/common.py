@@ -34,6 +34,8 @@ def dino_signature(settings):
     """Compare descriptor settings while allowing runtime-only batch changes and legacy tiles=1."""
     result = {key: value for key, value in settings.items() if key not in ("batch", "tile_batch")}
     result.setdefault("tiles", 1)
+    # Compatibility with the retained RGB experiment created during the ablation.
+    result.setdefault("color_mode", "color")
     return result
 
 
@@ -147,6 +149,7 @@ def load_config(path):
         (cfg["data"], "raw_dir"),
         (cfg["data"], "species_map"),
         (cfg["data"], "eutr_species_xlsx"),
+        (cfg["data"], "reference_manifest"),
     ):
         if block.get(key):
             value = Path(block[key]).expanduser()

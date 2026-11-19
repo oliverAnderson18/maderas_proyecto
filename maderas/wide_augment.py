@@ -8,6 +8,8 @@ from PIL import Image
 OUT_PX = 896  # 4 tiles x 224 px
 
 DEFAULTS = {
+    "preset": "legacy",
+    "simple_quality_probability": 0.0,
     "copies": 0,
     "val_zooms": [0.67, 1.5, 2.5], # degraded validation: one copy of every val photo per zoom (model selection)
     "zoom": [0.5, 3.0],            # field of view / training field, log-uniform
@@ -47,10 +49,12 @@ def wide_settings(cfg):
     if unknown:
         raise ValueError(f"Unknown wide_augment options: {sorted(unknown)}")
     settings = {**DEFAULTS, **given}
+    if settings['preset'] not in ('legacy', 'simple'):
+        raise ValueError('wide_augment.preset must be legacy or simple.')
     for key in ('rotate', 'flip'):
         if type(settings[key]) is not bool:
             raise ValueError(f'wide_augment.{key} must be boolean.')
-    for key in ('light_probability', 'optics_probability', 'resolution_probability',
+    for key in ('simple_quality_probability', 'light_probability', 'optics_probability', 'resolution_probability',
                 'sharpen_probability', 'jpeg_probability'):
         if not np.isfinite(settings[key]) or not 0 <= settings[key] <= 1:
             raise ValueError(f'wide_augment.{key} must be in [0, 1].')
@@ -79,6 +83,35 @@ def wide_plan(rng, settings, zoom=None):
     """Random choices of one copy (JSON-safe). zoom fixes the field of view (degraded validation copies)."""
     uniform = lambda key: float(rng.uniform(*settings[key]))
     log_uniform = lambda key: float(np.exp(rng.uniform(*np.log(settings[key]))))
+    if settings.get('preset') == 'simple':
+        # At most ONE geometric operation and ONE photometric operation.
+        # Quarter turns avoid reflected corners; zoom <= 1 crops real tissue.
+        plan = dict(zoom=1.0, angle=0.0, mirror=False, shear=0.0, aspect=1.0,
+                    centre=[float(rng.random()), float(rng.random())], light=None, optics=None)
+        choices = ['zoom'] + (['rotate'] if settings['rotate'] else []) + (['flip'] if settings['flip'] else [])
+        operation = str(rng.choice(choices)) if zoom is None else 'zoom'
+        if operation == 'zoom':
+            plan['zoom'] = float(zoom) if zoom is not None else log_uniform('zoom')
+        elif operation == 'rotate':
+            plan['angle'] = float(rng.choice([90, 180, 270]))
+        else:
+            plan['mirror'] = True
+        if rng.random() < settings['light_probability']:
+            l = dict(gain=1.0, gamma=1.0, gamma_rgb=[1.0]*3, offset=0.0,
+                     contrast=1.0, gain_r=1.0, gain_b=1.0, saturation=1.0,
+                     vignetting=0.0, gradient=0.0, gradient_angle=0.0)
+            key = str(rng.choice(['gain', 'contrast']))
+            l[key] = uniform(key)
+            plan['light'] = l
+        if rng.random() < settings['simple_quality_probability']:
+            # Exactly one quality degradation; no sharpening, noise or resizing.
+            o = dict(blur=0.0, resolution=1.0, sharpen=0.0, noise=0.0, shot=0.0, jpeg=None)
+            if rng.random() < 0.5:
+                o['blur'] = uniform('blur_sigma')
+            else:
+                o['jpeg'] = int(round(uniform('jpeg_quality')))
+            plan['optics'] = o
+        return plan
     plan = {"zoom": float(zoom) if zoom else log_uniform("zoom"),
             "angle": float(rng.uniform(0, 360)) if settings["rotate"] else 0.0,
             "mirror": bool(settings["flip"] and rng.random() < 0.5),

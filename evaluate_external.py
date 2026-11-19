@@ -610,6 +610,8 @@ def main():
 
     if selection.get("target") == "genus":
         from maderas.classify import genus_results, load_genus_rejector, save_genus_results
+        from maderas.evaluation_categories import add_categories, category_metrics
+        training_manifest = pd.read_csv(experiment_dir / 'dataset' / 'manifest.csv', dtype={'species_id': str})
         evaluation_frame = vectors.copy()
         evaluation_frame["image_id"] = [str(n) for n in numbers]
         evaluation_frame["image_path"] = [str(p) for p in paths]
@@ -624,9 +626,14 @@ def main():
             probabilities = np.mean([model.predict_proba(view) for view in rotated_vectors], axis=0)
             rejector = load_genus_rejector(config, schema, model_path.stem)
             detail, summary = genus_results(model, evaluation_frame, probabilities, rejector=rejector)
+            detail = add_categories(detail, training_manifest)
+            categories = category_metrics(detail)
+            summary['evaluation_categories'] = categories
+            summary['category_note'] = 'S=same training catalog piece; G=unseen piece of trained genus; N=untrained genus. Assumes identical catalog codes identify identical physical pieces across collections.'
             summary.update(candidate=model_path.stem, magnification=magnification,
                            rotation_angles=angles, source=str(excel_path))
             save_genus_results(output_dir / model_path.stem, detail, summary)
+            pd.DataFrame(categories).to_csv(output_dir / model_path.stem / 'category_metrics.csv', index=False)
             summaries.append(summary)
         pd.DataFrame(summaries).to_csv(output_dir / "model_comparison.csv", index=False)
         print(f"Direct genus evaluation saved in {output_dir}")

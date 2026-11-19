@@ -198,6 +198,17 @@ def show_genus_evaluation(detail, summary, directory):
     st.subheader("Clasificación directa por género")
     st.caption("Especie y código identifican el origen; las clases del modelo son géneros.")
     cols = st.columns(4)
+    if summary.get('evaluation_categories'):
+        st.subheader('Tipo de prueba: S / G / N')
+        st.caption('S: misma pieza de entrenamiento con otra captura. G: pieza nueva de un género conocido. N: género desconocido. Identidad basada en el código de catálogo.')
+        categories = pd.DataFrame(summary['evaluation_categories'])
+        st.dataframe(categories.rename(columns={'category': 'Categoría', 'images': 'Imágenes',
+                     'pieces': 'Piezas', 'accuracy': 'Acierto bruto',
+                     'unknown_rejection_rate': 'Rechazo desconocidos'}), hide_index=True)
+        selected_category = st.selectbox('Filtrar fotografías por categoría', ['Todas', 'S', 'G', 'N'])
+        if selected_category != 'Todas':
+            detail = detail.loc[detail.evaluation_category.eq(selected_category)]
+        st.caption('Las métricas generales y matrices siguientes corresponden al conjunto completo; el filtro afecta al visor de fotografías.')
     cols[0].metric("Exactitud (géneros conocidos)", percentage(summary["accuracy"]))
     cols[1].metric("F1 macro", percentage(summary["f1_macro"]))
     cols[2].metric("Imágenes evaluables", summary["supported_images"])
@@ -215,9 +226,19 @@ def show_genus_evaluation(detail, summary, directory):
             st.caption('La retención usa como denominador los aciertos antes del rechazo. '
                        'La puntuación equilibrada da igual peso a conocidos y desconocidos; '
                        'solo se calcula cuando ambos están presentes.')
-        st.caption(f"Umbral de distancia coseno: {summary['genus_rejection_threshold']:.4f}. "
+        threshold_kind = 'confianza' if summary.get('genus_rejection_metric') == 'confidence' else 'distancia coseno'
+        st.caption(f"Umbral de {threshold_kind}: {summary['genus_rejection_threshold']:.4f}. "
                    "Calibrado dejando fuera muestras físicas del entrenamiento; no garantiza detectar todos los géneros nuevos.")
         calibration = summary.get('genus_rejection_calibration', {})
+        if calibration.get("method") == "confidence_operating_mode":
+            mode = calibration["mode"]
+            target = ("90 % de acierto entre todas las imágenes aceptadas" if mode == "accuracy90"
+                      else "90 % de rechazo de géneros desconocidos")
+            st.caption(f"Objetivo en calibración LOSO/LOGO · {target}")
+            st.metric("Acierto entre todas las aceptadas", percentage(summary.get("accepted_accuracy")))
+            st.caption(f"{summary['correct_accepted_images']} aciertos de {summary['accepted_images']} imágenes aceptadas.")
+            if not calibration["feasible"]:
+                st.warning("Ningún umbral con imágenes aceptadas alcanzó el objetivo en calibración. El modo rechaza todas.")
         if calibration.get('method') in ('local_photos_specimen_LOSO_and_genus_LOGO_proxy', 'candidate_local_support_LOSO_LOGO'):
             gap = calibration.get('margin_threshold', -2)
             st.caption(f"Apoyo local: hasta {calibration['neighbors']} fotos por muestra. "
@@ -258,7 +279,8 @@ def show_genus_evaluation(detail, summary, directory):
                 st.image(str(path), use_container_width=True)
             st.write(f"Género real: {row.true_genus} | Predicho sin rechazo: {row.predicted_genus}")
             if summary.get("rejection_enabled"):
-                st.write(f"**Salida final: {row.final_genus}** | Distancia: {row.genus_rejection_distance:.4f} "
+                value = row.confidence if summary.get('genus_rejection_metric') == 'confidence' else row.genus_rejection_distance
+                st.write(f"**Salida final: {row.final_genus}** | {threshold_kind.capitalize()}: {value:.4f} "
                          f"| Umbral: {row.genus_rejection_threshold:.4f}")
                 if 'genus_rejection_margin' in row.index:
                     reasons = {'accepted': 'Aceptada', 'far_from_predicted_genus': 'Lejana al género propuesto',

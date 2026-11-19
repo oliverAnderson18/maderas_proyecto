@@ -268,6 +268,19 @@ def prepare_dino(cfg, audit_only=False):
     if not rows:
         raise ValueError("No images remain after species filtering.")
     frame = pd.DataFrame(rows)
+    reference = None
+    if cfg['data'].get('reference_manifest'):
+        if cfg["split"].get("genus_test_specimens") is not None:
+            raise ValueError("Use either data.reference_manifest or split.genus_test_specimens.")
+        reference = pd.read_csv(cfg['data']['reference_manifest'], dtype={'species_id': str})
+        if reference.file_name.duplicated().any() or frame.file_name.duplicated().any():
+            raise ValueError('Reference comparison requires unique file names.')
+        missing = set(reference.file_name) - set(frame.file_name)
+        if missing:
+            raise ValueError(f'Reference images missing: {sorted(missing)}')
+        frame = frame.set_index('file_name').loc[reference.file_name].reset_index()
+        if frame.sha256.tolist() != reference.sha256.tolist():
+            raise ValueError('Reference image bytes differ; cannot compare experiments.')
     # There are no anatomical labels; constant presence keeps the existing
     # duplicate-aware species split objective well-defined.
     genus_mode = cfg["classifier"].get("target", "species") == "genus"
@@ -276,8 +289,14 @@ def prepare_dino(cfg, audit_only=False):
         frame, excluded_genera = genus_splits(
             frame, cfg["split"]["fractions"], cfg["seed"],
             strategy=cfg["split"].get("genus_strategy", "three_way"),
-            scope=cfg["split"].get("genus_scope", "min_three"))
+            scope=cfg["split"].get("genus_scope", "min_three"),
+            test_specimens=cfg["split"].get("genus_test_specimens"))
         score = None
+        if reference is not None:
+            if set(frame.file_name) != set(reference.file_name):
+                raise ValueError('Genus scope differs from reference experiment.')
+            reference_splits = reference.set_index('file_name')['split']
+            frame['split'] = frame.file_name.map(reference_splits)
     else:
         presence = np.ones((len(frame), 1), dtype=int)
         frame["split"], score = balanced_splits(frame, presence, cfg["split"]["fractions"],
@@ -396,7 +415,8 @@ def prepare(cfg, audit_only=False):
         frame, excluded_genera = genus_splits(
             frame, cfg["split"]["fractions"], cfg["seed"],
             strategy=cfg["split"].get("genus_strategy", "three_way"),
-            scope=cfg["split"].get("genus_scope", "min_three"))
+            scope=cfg["split"].get("genus_scope", "min_three"),
+            test_specimens=cfg["split"].get("genus_test_specimens"))
         original_indices = frame.pop("_source_index").to_numpy(dtype=int)
         labels = [labels[i] for i in original_indices]
         presence = presence[original_indices]

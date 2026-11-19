@@ -8,12 +8,17 @@ import pandas as pd
 SPLITS = ("train", "val", "test")
 
 
-def genus_splits(frame, fractions, seed, *, strategy="three_way", scope="min_three"):
+def genus_splits(frame, fractions, seed, *, strategy="three_way", scope="min_three",
+                 test_specimens=None):
     """Split whole catalog specimens; singletons are train-only in all-genera mode."""
     if strategy not in ("three_way", "train_test"):
         raise ValueError("split.genus_strategy must be three_way or train_test.")
     if scope not in ("min_three", "all"):
         raise ValueError("split.genus_scope must be min_three or all.")
+    if test_specimens is not None and (
+        strategy != "train_test" or not isinstance(test_specimens, dict)
+    ):
+        raise ValueError("split.genus_test_specimens requires train_test and a mapping of genus to specimen IDs.")
     frame = frame.copy()
     frame["genus"] = frame.species_name.str.strip().str.split().str[0]
     if frame.genus.isna().any() or frame.genus.str.fullmatch(r"[A-Z][a-z]+").eq(False).any():
@@ -45,6 +50,18 @@ def genus_splits(frame, fractions, seed, *, strategy="three_way", scope="min_thr
             sizes = quotas(len(specimens), fractions)
             for name, ids in zip(SPLITS, np.split(specimens, np.cumsum(sizes)[:-1])):
                 frame.loc[frame.specimen_id.isin(ids), "split"] = name
+    for genus, ids in (test_specimens or {}).items():
+        rows = frame.genus.eq(genus)
+        available = set(frame.loc[rows, "specimen_id"])
+        expected_count = frame.loc[rows & frame.split.eq("test"), "specimen_id"].nunique()
+        if (not available or not isinstance(ids, list) or
+                not all(isinstance(specimen, str) for specimen in ids) or
+                len(ids) != expected_count or len(set(ids)) != expected_count or
+                not set(ids).issubset(available)):
+            raise ValueError(f"Invalid test specimens for {genus}: expected {expected_count} "
+                             f"distinct quoted IDs from {sorted(available)}.")
+        frame.loc[rows, "split"] = "train"
+        frame.loc[rows & frame.specimen_id.isin(ids), "split"] = "test"
     validate_genus_splits(frame, strategy=strategy, scope=scope)
     return frame, excluded
 

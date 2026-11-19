@@ -21,9 +21,15 @@ def main():
     parser.add_argument("--config", default="config.yaml", help="All paths are resolved relative to this YAML file.")
     parser.add_argument("--resume", action="store_true", help="Resumes exclusively train-yolo")
     parser.add_argument("--image", type=Path, help="New image for prediction")
+    parser.add_argument("--rejection-mode", choices=("accuracy90", "reject90"),
+                        help="Use a training-calibrated genus confidence mode for predict.")
     parser.add_argument("--output", type=Path, help="Ouput JSON for prediction")
     args = parser.parse_args()
     cfg = load_config(args.config)
+    if args.rejection_mode:
+        if args.command != "predict" or cfg["classifier"].get("target") != "genus" or not cfg.get("genus_rejection", {}).get("enabled"):
+            parser.error("--rejection-mode requires predict with genus rejection enabled.")
+        cfg["genus_rejection_mode"] = args.rejection_mode
     if cfg["classifier"].get("target") == "genus" and args.command in ("train-genus", "train-species-rejection"):
         parser.error("Direct genus training uses train-classifiers; legacy species-centroid/rejection commands are disabled.")
     if args.resume and args.command != "train-yolo":

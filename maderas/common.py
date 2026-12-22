@@ -119,6 +119,8 @@ def load_config(path):
     target = cfg["classifier"].get("target", "species")
     if target not in ("species", "genus"):
         raise ValueError("classifier.target must be species or genus.")
+    if type(cfg["classifier"].get("average_training_views", False)) is not bool:
+        raise ValueError("classifier.average_training_views must be true or false.")
     if target == "genus":
         if cfg["data"].get("specimen_unit") != "species_id":
             raise ValueError("Genus mode requires data.specimen_unit: species_id (one physical piece per catalog code).")

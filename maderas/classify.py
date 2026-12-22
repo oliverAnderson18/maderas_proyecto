@@ -21,7 +21,7 @@ from sklearn.neighbors import KNeighborsClassifier
 
 from .common import (file_hash, fresh_directory, genus_rejection_settings, manifest, read_json,
                      rejection_settings, run_path, write_json)
-from .features import load_training_views, load_vectors
+from .features import load_classifier_training_views, load_vectors
 
 
 def scientific_genus(species_name):
@@ -305,7 +305,7 @@ def train_genus(cfg):
     target = run_path(cfg, "genus_distance", metric)
     if target.exists():
         raise FileExistsError(f"{target} already exists; use another metric or experiment.")
-    fit_rows = load_training_views(cfg, frame, schema)
+    fit_rows = load_classifier_training_views(cfg, frame, schema)
     model = GenusDistance(metric).fit(fit_rows)
     tables, scores = {}, {}
     for split in ("train", "val", "test"):
@@ -967,7 +967,7 @@ def fit_genus_rejectors(cfg, frame, schema, fitted_models=None, training_views=N
             from sklearn.base import clone
             source = manifest(cfg).set_index('image_id')
             originals = frame.loc[frame.split.eq('train')].copy()
-            views = load_training_views(cfg, frame, schema) if training_views is None else training_views.copy()
+            views = load_classifier_training_views(cfg, frame, schema) if training_views is None else training_views.copy()
             for rows in (originals, views):
                 for key in ('genus', 'specimen_id'):
                     rows[key] = rows.image_id.map(source[key])
@@ -1016,7 +1016,7 @@ def fit_genus_rejectors(cfg, frame, schema, fitted_models=None, training_views=N
     if not representations:
         raise FileNotFoundError("Train the genus classifiers before fitting their rejection thresholds.")
     if settings.get('scope') == 'candidate':
-        pool = load_training_views(cfg, frame, schema) if training_views is None else training_views.copy()
+        pool = load_classifier_training_views(cfg, frame, schema) if training_views is None else training_views.copy()
         for key in ('genus', 'specimen_id'):
             pool[key] = pool.image_id.map(source[key])
         if pool[['genus', 'specimen_id']].isna().any().any():
@@ -1304,6 +1304,7 @@ def tune_genus_loso(cfg, frame, fit, candidates, out):
         "extractors": "frozen; YOLO may have seen CV-held specimens during anatomical training",
         "selection": 'joint_open_set_score' if joint else cfg['classifier'].get('cv_score', 'image_f1_macro'),
         "balance_specimens": cfg['classifier'].get('balance_specimens', False),
+        "average_training_views": cfg["classifier"].get("average_training_views", False),
         "rejection": 'Tuned for every configuration; same OOF data tune and rank, so score is optimistic development performance' if joint else "not used in classifier parameter search; calibrated separately on train",
         "folds": len(groups), "configurations_per_candidate": {
             name: len(list(ParameterGrid(grids[name]))) if isinstance(grids[name], dict) else len(grids[name]) for name in candidates},
@@ -1333,7 +1334,7 @@ def train_genus_classifiers(cfg):
         return rows
 
     frame = attach(frame)
-    fit = attach(load_training_views(cfg, frame, schema))
+    fit = attach(load_classifier_training_views(cfg, frame, schema))
     degraded = None
     if strategy == "three_way" and schema.get("degraded_sha256"):
         path = run_path(cfg, "features", "degraded_validation.csv")
@@ -1455,6 +1456,9 @@ def calibrate_genus_rejection(cfg):
     selection = read_json(directory / "selection.json")
     if selection.get("target") != "genus" or selection.get("vectors_sha256") != schema["vectors_sha256"]:
         raise ValueError("Saved genus classifiers do not match this experiment's vectors.")
+    if (selection.get("classifier_config", {}).get("average_training_views", False) !=
+            cfg["classifier"].get("average_training_views", False)):
+        raise ValueError("Use the same classifier.average_training_views setting as in training.")
     rejectors = fit_genus_rejectors(cfg, frame, schema)
     source = manifest(cfg).set_index("image_id")
     frame = frame.copy()
@@ -1491,7 +1495,7 @@ def train_classifiers(cfg):
     if not all(mask.any() for mask in masks.values()):
         raise ValueError("TAll three splits are needed to train/validate")
     train = frame.loc[masks["train"]]
-    augmented_train = load_training_views(cfg, frame, schema)
+    augmented_train = load_classifier_training_views(cfg, frame, schema)
     val = frame.loc[masks["val"]]
     degraded = None
     if schema.get('degraded_sha256'):

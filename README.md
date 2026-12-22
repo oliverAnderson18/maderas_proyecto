@@ -5,6 +5,14 @@ clasificadores Random Forest, SVM y KNN. Compara tres representaciones:
 anatomía predicha por YOLO, características visuales de DINO y su fusión.
 También puede predecir el género mediante distancias a centroides de especies.
 
+## Configuración de partida
+
+El ejemplo principal clasifica por género y compara YOLO11-seg, DINOv2 y su
+fusión con RF, SVM y KNN. Usa una separación por pieza física, validación
+LOSO y calibración del rechazo con datos de entrenamiento. Las 16 vistas
+adicionales se promedian con la fotografía original. Los umbrales de Whood
+se obtienen de la ejecución exportada que carga su servidor independiente.
+
 ## Modos de datos: COCO y DINO sin COCO
 
 El comportamiento del pipeline lo determina exclusivamente `data.mode` en el
@@ -21,9 +29,11 @@ Por tanto, el flujo descrito a continuación se ejecuta solo cuando el YAML
 contiene `data.mode: dino`. Cambiar ese valor a `coco` conserva el flujo
 original basado en anotaciones.
 
-### Entrenamiento DINO sin COCO: `test_images_EUTR_100`
+### Ejemplo alternativo por especie con DINO sin COCO: `test_images_EUTR_100`
 
-`config.local.yaml` configura actualmente `data.mode: dino`, una carpeta plana
+Para este ejemplo alternativo, usa `classifier.target: species`,
+`genus_rejection.enabled: false` y `classifier.average_training_views: false`.
+Configura `data.mode: dino`, una carpeta plana
 `data.raw_dir: test_images_EUTR_100`, `classifier.select_representation: dino`
 y `run_dir: artifacts/experiment_new_input`. Cada archivo debe empezar por el
 identificador de especie seguido de `-` o `_`, por ejemplo `0030-1.JPG`. El
@@ -90,16 +100,26 @@ para reproducir un experimento.
 ## 2. Configuración y datos
 
 Esta sección describe principalmente la estructura del modo `coco`. Para el
-modo `dino`, la configuración activa y los comandos específicos están al inicio
+modo `dino`, la configuración de ejemplo y los comandos específicos están al inicio
 del documento.
 
-Solo se utilizan `config.yaml` y `config.local.yaml`. Los comandos de esta guía
-usan el local. No hace falta ningún YAML adicional para el aumento de datos.
+La configuración versionada es `config.yaml`. Los comandos de esta guía usan
+`config.local.yaml`, una copia local excluida de Git. En un clon nuevo puedes
+crearla desde la raíz del proyecto con el siguiente comando de PowerShell.
 
-- `config.yaml`: plantilla; expone el aumento con `augment.views_per_image: 0`.
-- `config.local.yaml`: configuración de trabajo; actualmente apunta a
-  `artifacts/experiment_new_input`, con cuatro vistas adicionales de train
-  y `dino.tiles: 2` para el modo DINO sin COCO.
+```powershell
+if (-not (Test-Path -LiteralPath config.local.yaml)) {
+    Copy-Item -LiteralPath config.yaml -Destination config.local.yaml
+}
+```
+
+- La configuración de partida usa `data.mode: coco`, `dino.tiles: 4` y
+  `wide_augment.copies: 16`. Los rangos del perfil `legacy` se definen en
+  `maderas/wide_augment.py`. Para cambiarlos, añade las claves correspondientes
+  en `wide_augment`.
+- La selección manual de `Anacardium` solo se aplica a la división `train_test`
+  por género de esta colección. Retira `split.genus_test_specimens` si cambias
+  de catálogo o quieres que la semilla determine todas las piezas de prueba.
 - `run_dir` identifica el experimento completo. Para un entrenamiento nuevo,
   cambia ese valor a una carpeta nueva, por ejemplo
   `artifacts/experiment_augmentation_002`. No reutilices una carpeta entrenada
@@ -771,4 +791,3 @@ These values must be interpreted together: a strict threshold can reject valid
 known genera. A species absent from training but belonging to a trained genus
 may still receive that genus; this mechanism rejects *unfamiliar genera*, not
 individual unknown species.
-

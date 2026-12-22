@@ -171,6 +171,18 @@ def load_training_views(cfg, frame, schema):
     return pd.concat([original, augmented], ignore_index=True)
 
 
+def load_classifier_training_views(cfg, frame, schema):
+    """Optionally pool each original photo and its augmented descriptors."""
+    pool = load_training_views(cfg, frame, schema)
+    if not cfg.get("classifier", {}).get("average_training_views", False) or not schema.get("augmented_rows", 0):
+        return pool
+    columns = schema["columns"]
+    originals = frame.loc[frame.split.eq("train")].copy()
+    averages = pool.groupby("image_id", sort=False)[columns].mean()
+    originals[columns] = averages.loc[originals.image_id].to_numpy()
+    return originals.reset_index(drop=True)
+
+
 def tile_boxes(width, height, tiles):
     """Non-overlapping grid cells covering the image; never create empty crops."""
     if type(tiles) is not int or not 1 <= tiles <= min(width, height):

@@ -2,11 +2,15 @@
 *.py[cod]
 .venv/
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
 
 artifacts/*
 !artifacts/.gitkeep
 
 data/
+/data.zip
 weights/
 test_images/
 test_images_ext/

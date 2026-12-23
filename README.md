@@ -31,7 +31,7 @@ original basado en anotaciones.
 
 ### Ejemplo alternativo por especie con DINO sin COCO: `test_images_EUTR_100`
 
-Para este ejemplo alternativo, usa `classifier.target: species`,
+Crea config.dino.yaml a partir del YAML principal. En este archivo usa `classifier.target: species`,
 `genus_rejection.enabled: false` y `classifier.average_training_views: false`.
 Configura `data.mode: dino`, una carpeta plana
 `data.raw_dir: test_images_EUTR_100`, `classifier.select_representation: dino`
@@ -47,12 +47,12 @@ ese filtro, se indica la ruta del Excel y su hoja en el YAML.
 Desde la raíz del proyecto, con `maderas_limpio` activado:
 
 ```powershell
-python -m maderas doctor --config config.local.yaml
-python -m maderas audit-data --config config.local.yaml  # opcional
-python -m maderas prepare --config config.local.yaml
-python -m maderas extract --config config.local.yaml
-python -m maderas train-classifiers --config config.local.yaml
-python -m maderas analyze --config config.local.yaml
+python -m maderas doctor --config config.dino.yaml
+python -m maderas audit-data --config config.dino.yaml  # opcional
+python -m maderas prepare --config config.dino.yaml
+python -m maderas extract --config config.dino.yaml
+python -m maderas train-classifiers --config config.dino.yaml
+python -m maderas analyze --config config.dino.yaml
 ```
 
 `prepare` divide por especie en train, val y test y mantiene juntas las copias
@@ -159,7 +159,7 @@ ve directamente al apartado 5.** No repitas `prepare`, `extract` o el
 entrenamiento sobre sus carpetas existentes.
 
 Antes de empezar, configura un `run_dir` nuevo en `config.local.yaml`.
-Después ejecuta las etapas en este orden:
+Para la configuración COCO, sigue el orden de abajo. Si ya completaste prepare, continúa en train-yolo con el mismo YAML. Pasa al siguiente comando solo cuando el anterior termine correctamente.
 
 ```powershell
 # Comprueba rutas, versiones y disponibilidad de CUDA.
@@ -168,7 +168,7 @@ python -m maderas doctor --config config.local.yaml
 # Opcional: inspecciona datos, filtros y splits sin crear el dataset YOLO.
 python -m maderas audit-data --config config.local.yaml
 
-# Construye etiquetas, manifiesto y particiones train/val/test.
+# Prepara las etiquetas, el manifiesto y las particiones.
 python -m maderas prepare --config config.local.yaml
 
 # Entrena YOLO11-seg con train; el checkpoint se selecciona con val.
@@ -177,7 +177,7 @@ python -m maderas train-yolo --config config.local.yaml
 # Extrae originales y, si se ha activado, vistas adicionales solo de train.
 python -m maderas extract --config config.local.yaml
 
-# Entrena nueve candidatos; selecciona en val y evalúa el elegido en test.
+# En la configuración actual, selecciona por LOSO y evalúa en test.
 # También ajusta los centroides si genus_distance.enabled es true.
 python -m maderas train-classifiers --config config.local.yaml
 
@@ -185,10 +185,10 @@ python -m maderas train-classifiers --config config.local.yaml
 python -m maderas analyze --config config.local.yaml
 ```
 
-Los nueve candidatos son `{yolo,dino,fusion}_{rf,svm,knn}`.
-`classifier.select_representation` limita la selección a `fusion`, `yolo`
-o `dino`; `auto` permite elegir entre todas las representaciones.
-La selección se hace por F1 macro de especie en validación, no mirando test.
+La configuración actual compara nueve candidatos de género con YOLO, DINOv2
+y fusión. Selecciona por F1 macro por pieza física mediante LOSO. Con el
+rechazo activado, train-classifiers guarda también su calibración.
+
 
 Las etapas principales protegen sus carpetas existentes. Si una ejecución
 deja una etapa incompleta, conserva los archivos para diagnóstico; no supongas
@@ -653,14 +653,14 @@ not cross-validation. External tests that reuse the same physical specimens
 are not evidence of independence from training.
 
 The following commands describe the earlier DINO-only `three_way` configuration;
-restore that configuration in a separate YAML file before running them:
+restore that configuration in config.genus_dino.yaml before running them:
 
 ```powershell
-python -m maderas audit-data --config config.local.yaml
-python -m maderas prepare --config config.local.yaml
-python -m maderas extract --config config.local.yaml
-python -m maderas train-classifiers --config config.local.yaml
-python -m maderas analyze --config config.local.yaml
+python -m maderas audit-data --config config.genus_dino.yaml
+python -m maderas prepare --config config.genus_dino.yaml
+python -m maderas extract --config config.genus_dino.yaml
+python -m maderas train-classifiers --config config.genus_dino.yaml
+python -m maderas analyze --config config.genus_dino.yaml
 ```
 
 Use a new `run_dir` for each experiment. There is no YOLO training step in this
@@ -701,9 +701,9 @@ For legacy species experiments omit `classifier.target` or set it to `species`,
 restore the appropriate `data.mode`/`raw_dir`, and use a separate experiment.
 Old saved experiment configurations and results remain unchanged.
 
-## Two-to-one genus experiment without validation
+## Two-to-one genus experiment with a fixed candidate (optional)
 
-The YAML files now demonstrate a separate `experiment_genus_2to1_fusion_001` run:
+These settings describe a separate `experiment_genus_2to1_fusion_001` run:
 
 ```yaml
 split:
@@ -713,6 +713,7 @@ split:
 classifier:
   target: genus
   select_representation: fusion
+  cv: none
   genus_fixed_candidate: fusion_svm
 ```
 
@@ -747,7 +748,7 @@ To restore the earlier three-part genus experiment, set
 `split.genus_strategy: three_way` and `split.genus_scope: min_three`; the
 classifier is selected on validation macro F1. To train species instead, set
 `classifier.target: species`; the existing species splits and model selection
-remain in force. Use a new `run_dir` whenever changing any of these settings.
+remain in force. Remove split.genus_test_specimens when switching to three_way, and disable genus_rejection.enabled when switching to species. Use a new `run_dir` whenever changing any of these settings.
 
 Run the configured fusion experiment with `prepare`, `train-yolo`, `extract`,
 `train-classifiers`, and optionally `analyze`, using `--config config.local.yaml`.
@@ -766,25 +767,22 @@ Open the saved test results in the app with
 `--evaluation external_evaluation_internal_test`. There is no
 `external_evaluation_internal_val` in this mode.
 
-### Rejecting unknown genera in an existing genus experiment
+### Calibrating rejection in an existing genus experiment
 
-Set `genus_rejection.enabled: true` in the YAML. The threshold is fitted from
-**original train images only**: each train specimen is compared with the other
-train specimens of its genus; images compared with other genera provide proxy
-unknowns. A cosine-distance threshold maximizes their balanced discrimination,
-subject to `min_train_known_coverage`. This is a training proxy, not a guarantee
-for new devices or wood specimens. The classifier's raw genus and probability
-remain visible; the final genus becomes `No conocido` above the threshold.
+With the current confidence-based method, train-classifiers already calibrates
+rejection when enabled. It uses LOSO predictions for known genera and LOGO
+predictions as proxies for unknown genera. Both come from training. A prediction
+is accepted when its confidence reaches the saved threshold.
 
-If classifiers already exist, this command fits rejection for their YOLO, DINO
-and fusion representations and refreshes saved internal results without
-retraining the image models:
+Run the following command only when the classifiers and LOSO predictions
+already exist and the run has no genus_rejection output yet. It creates that
+directory and refreshes the saved results.
 
-```powershell
-python -m maderas calibrate-genus-rejection --config config.local.yaml
-```
+    python -m maderas calibrate-genus-rejection --config config.local.yaml
 
-Run external evaluation again to populate the new rejection fields. Closed-set
+Run external evaluation again to report the new rejection results.
+
+Closed-set
 accuracy and macro F1 still use known genera and raw predictions. The app also
 shows known-genus coverage, unknown-genus rejection and open-set accuracy.
 These values must be interpreted together: a strict threshold can reject valid

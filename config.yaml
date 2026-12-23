@@ -1,6 +1,6 @@
 # Relative paths are resolved from the directory containing this file.
 seed: 42
-run_dir: artifacts/experiment_genus_average_views
+run_dir: artifacts/experiment_genus_wide_augment_anacardium_0035
 data:
   mode: coco  # Train YOLO11-seg and extract both YOLO anatomy and color DINO vectors.
   raw_dir: data/raw_selected
@@ -45,7 +45,7 @@ dino:
   # DINO weights stay frozen. Inference rotation pooling defaults to a single original view.
   tile_batch: 2  # Maximum DINO tiles per forward pass
 classifier:
-  average_training_views: true  # Mean of the original and augmented descriptors per training photo.
+  average_training_views: false  # Each original and augmented view is a separate training observation.
   selection_objective: f1  # Select classifiers by train-only LOSO F1; calibrate rejection afterwards.
   cv: loso  # LOSO validates and selects hyperparameters/model using train specimens only.
   target: genus  # species preserves the legacy pipeline; genus uses whole-specimen splits.

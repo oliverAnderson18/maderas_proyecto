@@ -1,4 +1,4 @@
-# Decisiones del nuevo pipeline
+# Metodología del caso de estudio
 
 ## Qué se filtra
 
@@ -24,28 +24,19 @@ manera compatible a imágenes nuevas sin usar sus etiquetas reales.
 
 ## División y prevención de fugas
 
-El criterio de división usa especies y presencia de rasgos para estratificar, pero
-ninguna característica se normaliza con val/test. Los grupos de duplicados exactos
-son indivisibles. Se resuelven redondeos por especie y globales; cada especie recibe
-al menos un grupo en cada split. Una búsqueda aleatoria reproducible minimiza
-carencias de cobertura anatómica y desviaciones de sus proporciones. Sus objetivos
-y la semilla están en `splits.py` y en la configuración.
+La configuración principal aplica el filtro del catálogo EUTR y conserva
+los géneros con al menos tres piezas. En esta colección se asume que cada
+código corresponde a una pieza física. Las fotos y vistas de cada pieza
+permanecen juntas. La ejecución de Whood reserva 9 piezas para prueba y utiliza
+20 para desarrollo. En Anacardium, `split.genus_test_specimens` fija la pieza
+0035 para prueba. El resto de la partición utiliza la semilla configurada.
 
-YOLO se ajusta con train y su mejor checkpoint se elige con val. DINOv2 está
-congelado. Los vectores anatómicos de train, val y test se obtienen siempre a partir
-de predicciones del mismo checkpoint, no de etiquetas reales. Los clasificadores
-se ajustan solo con train, se seleccionan por F1 macro en val y se evalúa el elegido
-en test. Los transformadores y PCA se ajustan solo con train.
-
-Los vectores YOLO de train proceden de imágenes vistas por el segmentador. Esto
-puede darles una calidad distinta a los de test. Test sigue siendo un conjunto
-reservado para este entrenamiento nuevo; para un estudio más estricto de la
-segunda etapa se podrían generar predicciones out-of-fold del segmentador, lo
-que requeriría entrenar varios segmentadores. Esa extensión no está implementada.
-
-Solo hay identificadores de especie. No se garantiza independencia por espécimen
-físico ni por lote de adquisición. Las métricas describen clasificación de imágenes
-del mismo catálogo; no evalúan reconocimiento de especies desconocidas.
+YOLO se ajusta con una subdivisión de las piezas de desarrollo. Se reserva
+una pieza por género para seleccionar sus pesos. DINOv2 permanece congelado.
+El segmentador es común a los pliegues LOSO del clasificador, de modo que
+una pieza de validación del clasificador puede haber intervenido en el ajuste
+del segmentador. Esta limitación afecta a los candidatos de YOLO y fusión.
+Las piezas de prueba se mantienen fuera del ajuste de ambos componentes.
 
 ## Qué contienen los vectores
 
@@ -60,11 +51,10 @@ si hay solapamientos. Una imagen sin detecciones conserva un vector anatómico d
 ceros y se incluye en el clasificador; no se elimina para mejorar artificialmente
 el resultado.
 
-DINOv2 ViT-S/14 entrega 384 componentes visuales por imagen. Se utiliza RGB,
-redimensionado del lado corto a 256, recorte central de 224×224 y normalización
-ImageNet. Es la transformación de evaluación elegida, no una comparación píxel a
-píxel con las máscaras. Para otro `image_size`, el lado corto crece en proporción
-256/224. El descriptor resume ese recorte central.
+DINOv2 ViT-S/14 produce un descriptor de 384 componentes. La configuración
+principal alinea la imagen RGB, la divide en 4 × 4 teselas y prepara cada una
+a 224 × 224 píxeles con normalización ImageNet. La media de los 16 descriptores
+conserva las 384 componentes. El segmentador procesa la vista completa.
 
 La fusión tiene **483 componentes**. Cada bloque se estandariza con medias y
 desviaciones de train, se normaliza a norma L2 y se concatena con el mismo peso
@@ -78,34 +68,24 @@ cuya contribución de cada representación puede medirse por separado.
 
 ## Modelos y métricas
 
-Se entrenan RF y SVM para YOLO, DINO y fusión: seis candidatos con los parámetros
-del YAML. RF usa `balanced_subsample`; SVM usa `balanced`. Con
-`select_representation: fusion` se elige RF o SVM para la combinación. `auto`
-permite seleccionar cualquiera de los seis. Los empates de F1 macro se resuelven
-por accuracy de val y, finalmente, por nombre de candidato.
+El generador combina tres representaciones con RF, SVM y kNN. Para cada
+combinación compara tres valores de un hiperparámetro en 20 pliegues LOSO.
+En cada pliegue se excluye una pieza completa, se ajustan el escalado y el
+clasificador con las demás y se promedian las probabilidades de las fotografías
+originales de la pieza reservada. Se selecciona por F1 macro por pieza.
+El modelo elegido se ajusta con las 20 piezas de desarrollo.
 
-RF y SVM guardan modelos separados. La SVM estima probabilidades con la calibración
-interna de libsvm usando únicamente train; con pocas muestras por especie esas
-probabilidades pueden ser poco fiables. `predict` puede diferir de la especie con
-mayor probabilidad en SVM, por lo que accuracy y top-1 por probabilidad no están
-obligados a coincidir.
+La calibración utiliza las predicciones de LOSO para géneros conocidos y
+excluye un género completo por pliegue (LOGO) para simular desconocidos.
+Whood aplica dos umbrales a la confianza máxima del mismo clasificador.
+Los objetivos del 90 % corresponden a la calibración. En prueba se informa
+también de cobertura, acierto entre las aceptadas y rechazo de desconocidas.
 
-Accuracy mide la proporción de imágenes acertadas. Recall macro promedia el recall
-de cada especie, F1 macro promedia su F1 y les da el mismo peso. Balanced accuracy
-coincide con recall macro cuando se evalúan todas las especies. Precision macro,
-F1 ponderado, top-3/top-5, matriz de confusión y resultados por especie complementan
-la evaluación. El top-k se limita al número de especies disponibles. Como análisis
-secundario se calculan también accuracy, balanced accuracy, F1 macro y top-k por
-género, considerando como género la primera palabra del nombre científico. Estas
-métricas permiten reconocer errores dentro del mismo género, pero no intervienen en
-la selección del modelo, que sigue priorizando la clasificación exacta de especie.
-El resumen de candidatos incluye accuracy y F1 de train con el prefijo `train_`
-únicamente como diagnóstico de sobreajuste; la selección usa solo validación.
-
-No se reportan cifras reales antes de entrenar. La prueba sintética comprueba
-funcionamiento, no calidad científica. La selección y sus ajustes se deben cerrar
-antes de usar test; explorar repetidamente test para cambiar umbrales invalida su
-papel como evaluación final.
+Las categorías de evaluación distinguen las fotografías de una pieza de
+entrenamiento (S), una pieza nueva de género conocido (G) y un género ajeno
+al catálogo (N). La exactitud y el top-k de clasificación se interpretan sobre
+los géneros conocidos. Consulta las [configuraciones alternativas](variantes.md)
+para los experimentos por especie, con partición fija o por centroides.
 
 ## Similitud y representación
 
@@ -124,7 +104,7 @@ imágenes y no son observaciones independientes.
 
 PCA se ajusta con train, proyecta el split configurado y muestra cuánta varianza de
 train explican sus dos componentes. Se guarda una fila por imagen con coordenadas
-y especie. Con 96 especies la figura es un resumen; utiliza el CSV para inspeccionar
+y especie. La figura resume la distribución de los datos; utiliza el CSV para inspeccionar
 identificadores concretos. El silhouette es exploratorio, puede ser bajo y no
 sustituye la evaluación supervisada.
 

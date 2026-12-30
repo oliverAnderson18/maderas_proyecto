@@ -1,0 +1,138 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Whood · Identificación de madera</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f4ee;color:#20352e;font:16px/1.5 system-ui,sans-serif}main,header{max-width:1040px;margin:auto;padding:20px}header{display:flex;align-items:center;gap:11px;border-bottom:1px solid #d2d5c9;font:bold 26px Georgia}header i{width:32px;height:32px;border:2px solid #45624d;border-radius:46% 54% 42% 58%;background:repeating-radial-gradient(ellipse at 42% 60%,#45624d 0 1px,transparent 2px 5px)}.hero{background:#214234;color:white;border-radius:18px;overflow:hidden;display:grid;grid-template-columns:1.6fr 1fr}.hero div{padding:clamp(22px,4vw,50px)}.hero img{width:100%;height:100%;min-height:160px;max-height:255px;object-fit:cover}.hero h1,h2,h3{font-family:Georgia,serif;font-weight:normal;line-height:1.1}.hero h1{font-size:clamp(34px,5vw,61px);margin:0}.hero p{margin:15px 0 0;color:#e0e9da;max-width:38em}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:20px 0}.card{background:#fffefa;border:1px solid #d8dccf;border-radius:16px;padding:clamp(18px,3vw,32px);min-width:0}h2{font-size:29px;margin:0 0 16px}h3{font-size:23px}button,.pick{display:inline-block;font:inherit;font-weight:600;color:#203e31;cursor:pointer;border:1px solid #90a595;border-radius:9px;padding:10px 15px;background:white}.pick{margin:0 4px 8px 0}.pick:focus-within{outline:3px solid #bf8351}.pick input{position:absolute;width:1px;height:1px;opacity:0}button{background:#224b39;color:white;width:100%;margin-top:14px}button:disabled{opacity:.5;cursor:default}.preview{max-width:100%;height:175px;object-fit:contain;background:#efeee8;width:100%;border-radius:7px}.muted,small{color:#53665a}.mode{display:block;border:1px solid #d0d8ca;padding:10px;border-radius:9px;margin-bottom:8px}.mode:has(:checked){background:#eef4eb;border-color:#799880}.mode small{display:block;margin-left:25px}input{accent-color:#26593e}fieldset{border:0;margin:15px 0 0;padding:0}legend{font-weight:650;margin-bottom:7px}#verdict{font:normal 35px Georgia;margin:10px 0}progress{width:100%;accent-color:#688757;height:8px}li{padding:5px 0}li span{float:right;font-variant-numeric:tabular-nums}.status{color:#845128}p{margin:10px 0}button:focus-visible{outline:3px solid #b4793f}@media(max-width:700px){.grid{grid-template-columns:1fr}.hero{grid-template-columns:1fr}.hero img{height:75px;min-height:0}.card{padding:20px}main{padding:14px}}
+
+body{background:#f4f2e9;color:#203a32}
+header,main{max-width:1120px}
+header{height:72px;border:0}
+header i{background-color:#dbe4c8}
+#share{margin:0 0 0 auto;width:auto;background:transparent;color:#234737;border:1px solid #aebdae;font:600 15px system-ui}
+.hero{background:#193f31;grid-template-columns:1.15fr 1fr;border-radius:20px}
+.hero div{align-self:center}
+.hero h1{font-size:clamp(38px,6vw,72px);letter-spacing:-.045em}
+.hero img{height:245px;max-height:none;object-position:center}
+.grid{align-items:start}
+.card{box-shadow:0 4px 20px #273d2910}
+#results{border-top:5px solid #809367}
+#results[data-accepted=false]{border-top-color:#b17b42}
+#results[data-accepted=false] #verdict{color:#7a491c}
+#results[data-accepted=true] #verdict{font-style:italic;color:#235942}
+#report h3{margin:22px 0 5px}
+#ranking{padding-left:25px}#ranking li::marker{color:#71836d}
+#analyze{min-height:48px}
+dialog{max-width:min(420px,92vw);border:1px solid #c8d3c3;border-radius:18px;padding:24px;color:#213e30}
+dialog::backdrop{background:#15281ed1}
+dialog img{width:205px;max-width:100%;image-rendering:pixelated;display:block;margin:auto}
+dialog img[hidden]{display:none}
+dialog select{padding:8px;max-width:100%;font:inherit}
+#address{overflow-wrap:anywhere;font-weight:650}
+@media(max-width:700px){header{height:60px}.hero{grid-template-columns:1fr}.hero img{height:82px}.hero div{padding:21px}.hero p{margin-top:8px}.grid{gap:12px}.pick{min-height:44px}}
+</style>
+<header><i aria-hidden="true"></i>Whood<button id="share" hidden>Abrir en el móvil</button></header>
+<dialog id="connect" aria-labelledby="connect-title"><h2 id="connect-title">Abrir en el móvil</h2>
+<p>Conecta ambos dispositivos a la misma red y escanea el código con la cámara.</p>
+<label id="networks" hidden>Dirección del ordenador <select id="network"></select></label>
+<img id="qr" hidden alt="Código QR para abrir Whood"><p id="address" aria-live="polite"></p>
+<details><summary>Si el móvil no conecta</summary><p>Algunas redes de campus aíslan los dispositivos. Activa el punto de acceso del móvil, conecta el ordenador a él y vuelve a abrir este cuadro. Si Windows pide permiso, permite Whood en tu red privada.</p></details>
+<button id="closeDialog">Cerrar</button></dialog><main><section class="hero"><div><h1>Identificar madera</h1><p>Fotografía de cerca la sección transversal de la pieza, con la superficie enfocada y bien iluminada.</p></div><img src="/madera.jpg" alt="Detalle de una sección transversal de madera"></section>
+<div class="grid"><section class="card"><h2>Tu muestra</h2><label class="pick">Subir una foto<input type="file" id="upload" accept="image/jpeg,image/png,image/webp"></label><label class="pick">Hacer una foto<input id="camera" type="file" accept="image/*" capture="environment"></label><p class="muted">JPG, PNG o WebP · Las fotos grandes se adaptan automáticamente. Se conserva el original.</p><img id="preview" class="preview" alt="Fotografía seleccionada" hidden><fieldset><legend>Modo de identificación</legend>
+<label class="mode"><input type="radio" name="mode" value="accuracy90" checked> <b>Conservador</b><small>Prioriza el acierto al dar un nombre. Objetivo en calibración: 90 % de acierto entre las aceptadas.</small></label>
+<label class="mode"><input type="radio" name="mode" value="reject90"> <b>Filtro de desconocidos</b><small>Busca rechazar al menos el 90 % de las imágenes de géneros ajenos al catálogo durante la calibración.</small></label></fieldset>
+<button id="analyze" disabled>Identificar muestra</button><p id="status" role="status" class="status"></p></section>
+<section class="card" id="results" aria-live="polite"><h2>Identificación</h2><p id="empty" class="muted">El resultado aparecerá aquí al analizar tu fotografía.</p><div id="report" hidden><div id="verdict"></div><p id="explain"></p><small id="scores"></small><h3>Cinco géneros candidatos</h3><p class="muted">Ordenados por puntuación de DINO‑SVM entre los ocho géneros del catálogo.</p><ol id="ranking"></ol></div></section></div></main>
+<script>
+const el=id=>document.getElementById(id), pct=x=>(100*x).toLocaleString('es-ES',{maximumFractionDigits:2})+' %';
+let photo=null,result=null,previewUrl=null,busy=false;
+function show(){const mode=document.querySelector('[name=mode]:checked').value;
+ el('empty').hidden=!!result;el('report').hidden=!result;if(!result){delete el('results').dataset.accepted;return;}
+ const rule=result.modes[mode];el('results').dataset.accepted=String(rule.accepted);el('verdict').textContent=rule.accepted?result.ranking[0].genus:'Identificación no concluyente';
+ el('explain').textContent=rule.accepted?'Género del catálogo aceptado por el modelo.':'La puntuación queda por debajo del umbral. Los candidatos indican qué géneros consideró el modelo.';
+ el('scores').textContent='Puntuación de la primera opción: '+pct(result.confidence)+' · Umbral: '+pct(rule.threshold);
+ el('ranking').replaceChildren(...result.ranking.map(x=>{let li=document.createElement('li'),s=document.createElement('span'),bar=document.createElement('progress');li.textContent=x.genus;s.textContent=pct(x.probability);bar.max=1;bar.value=x.probability;bar.setAttribute('aria-label',x.genus);li.append(s,bar);return li}));}
+// Send normal photos unchanged. Only the working copy is resized.
+const uploadLimit=64*1024*1024;
+async function preparePhoto(file, url){
+  const image=new Image();
+  image.src=url;
+  try {
+    await image.decode();
+    const w=image.naturalWidth, h=image.naturalHeight;
+    if(file.size<=uploadLimit && w*h<=32000000 && Math.max(w,h)<=16384) return file;
+    const scale=Math.min(1,3072/Math.max(w,h));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.round(w*scale));
+    canvas.height=Math.max(1,Math.round(h*scale));
+    try {
+      const ctx=canvas.getContext('2d');
+      ctx.imageSmoothingQuality='high';
+      // The browser has already applied the EXIF orientation.
+      ctx.drawImage(image,0,0,canvas.width,canvas.height);
+      const type=file.type==='image/jpeg' ? 'image/jpeg' : 'image/png';
+      const copy=await new Promise(resolve=>canvas.toBlob(resolve,type,0.96));
+      if(!copy || !copy.size) throw new Error();
+      return copy;
+    } finally {
+      canvas.width=canvas.height=0;
+    }
+  } catch {
+    // Some mobile browsers cannot render a full-size camera photo.
+    // The server can still open and reduce it independently.
+    if(file.size<=uploadLimit) return file;
+    throw new Error('El dispositivo no ha podido preparar la fotografía. Prueba desde el ordenador.');
+  }
+}
+for(const id of ['upload','camera'])el(id).onchange=async e=>{
+  const file=e.target.files[0];
+  if(!file || busy) return;
+  e.target.value='';
+  photo=null;result=null;show();
+  el('analyze').disabled=true;
+  el('preview').hidden=true;
+  if(previewUrl) URL.revokeObjectURL(previewUrl);
+  const url=previewUrl=URL.createObjectURL(file);
+  el('status').textContent='Preparando la fotografía…';
+  try {
+    const prepared=await preparePhoto(file,url);
+    if(url!==previewUrl) return; // A different photo has been selected.
+    photo=prepared;
+    if(photo!==file){
+      URL.revokeObjectURL(url);
+      previewUrl=URL.createObjectURL(photo);
+    }
+    el('preview').src=previewUrl;
+    el('preview').hidden=false;
+    el('status').textContent=photo===file?'':'Foto adaptada para el análisis. El original se conserva.';
+    el('analyze').disabled=false;
+  } catch(err){
+    if(url===previewUrl) el('status').textContent=err.message;
+  }
+};
+document.querySelectorAll('[name=mode]').forEach(input=>input.onchange=show);
+el('analyze').onclick=async()=>{if(!photo||busy)return;busy=true;for(const id of ['upload','camera','analyze'])el(id).disabled=true;el('status').textContent='Analizando la madera… La primera consulta carga el modelo.';
+ try{const response=await fetch('/identificar',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:photo});if(!response.ok){const err=await response.json().catch(()=>({}));throw Error(err.error||'No se pudo analizar la foto. Comprueba el servidor e inténtalo de nuevo.')}result=await response.json();show();el('status').textContent='Análisis completado.';el('results').scrollIntoView({behavior:'smooth',block:'nearest'});}
+ catch(e){el('status').textContent=e.message}finally{busy=false;for(const id of ['upload','camera','analyze'])el(id).disabled=false;}};
+
+const localDesktop=['localhost','127.0.0.1'].includes(location.hostname);
+el('share').hidden=!localDesktop;
+el('closeDialog').onclick=()=>el('connect').close();
+function displayAddress(){
+ const ip=el('network').value;
+ el('address').textContent='http://'+ip+':'+location.port;
+ el('qr').hidden=true;el('qr').src='/qr?ip='+encodeURIComponent(ip);
+ if(el('qr').complete&&el('qr').naturalWidth)el('qr').hidden=false;
+}
+el('network').onchange=displayAddress;
+el('qr').onload=()=>{el('qr').hidden=false};
+el('qr').onerror=()=>{el('qr').hidden=true};
+el('share').onclick=async()=>{
+ el('qr').hidden=true;el('networks').hidden=true;
+ el('address').textContent='Buscando la dirección del ordenador…';el('connect').showModal();
+ try{
+  const response=await fetch('/conexion');if(!response.ok)throw Error();
+  const ips=await response.json();if(!ips.length)throw Error();
+  el('network').replaceChildren(...ips.map(ip=>new Option(ip,ip)));
+  el('networks').hidden=ips.length<2;displayAddress();
+ }catch{el('address').textContent='Whood no pudo obtener la dirección para el móvil. Comprueba la conexión del ordenador y vuelve a abrir este cuadro.'}
+};
+</script></html>
